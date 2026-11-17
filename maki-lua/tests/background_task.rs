@@ -5,6 +5,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
