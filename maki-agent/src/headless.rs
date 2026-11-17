@@ -33,10 +33,13 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    DoneReason, EventStreamGuard, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
-    RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines, event_stream,
+    DoneReason, EventStreamGuard, InputSource, McpHandle, McpSession, ModelSlot, PermissionsConfig,
+    RunLedger, RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines,
+    event_stream,
 };
 
+/// Closing turns in a row that may be needed to drain quiet items.
+const MAX_CLOSING_TURNS: u32 = 3;
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const UNREPORTED_HEAD: &str = "background task result(s) never reached the model before";
 const UNREPORTED_TAIL: &str = "Tasks still running are stopped, and resuming this session \
@@ -531,6 +534,31 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let (model_tx, mut model_rx) = unbounded_channel::<Model>();
     let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
 
+    let runs = crate::runs::start_session(
+        &params.config.runs,
+        base_tx.clone(),
+        params.resumed.id.id(),
+        false,
+    );
+    // A run the journal lost is still in the session, with what it was and
+    // what it said, so the hub takes it back and a message revives it.
+    if let (Some(runs), Some(session)) = (runs.as_ref(), params.resumed.session.as_ref()) {
+        crate::runs::remember_session_runs(&runs.hub, session);
+    }
+    // The session's own consumer of the runs' notices: a notice that arrives
+    // while `main` is idle starts a turn of its own.
+    let (waker, wake_rx) = match runs
+        .as_ref()
+        .filter(|_| params.runs.is_some_and(|runs| runs.wake_main))
+    {
+        Some(ctx) => {
+            let (wake_tx, wake_rx) = flume::unbounded();
+            let hub = Arc::clone(&ctx.hub);
+            let driver = tokio::spawn(Arc::clone(&hub).drive_main(ChannelWake(wake_tx)));
+            (Some((hub, driver)), Some(wake_rx))
+        }
+        None => (None, None),
+    };
     let session_ref = params.resumed.id.clone();
     let mailbox = open_mailbox(&params.resumed);
 
@@ -656,6 +684,12 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                     .await
                 }
                 Next::Prompt(mut input) | Next::Woken(mut input) => {
+                    inputs.mode = input.mode.clone();
+                    // A turn of `main` is open, so a notice that arrives now waits for
+                    // it instead of starting a second one.
+                    if let Some((hub, ..)) = &waker {
+                        hub.main_turn_begins();
+                    }
                     // An ask holds this lock from before its request goes out
                     // until its answer lands, so a free lock means nothing
                     // queued has a taker. A call moved to the background can
@@ -689,8 +723,10 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             prompt_slots: Arc::clone(&params.prompt_slots),
                             subagent_cancels: Arc::new(CancelMap::new()),
                             ledger: turn.ledger(),
+                            registry: Arc::clone(ToolRegistry::global_arc()),
                             audience: ToolAudience::MAIN,
                             model_policy: Arc::clone(&params.model_policy),
+                            runs: runs.clone(),
                         },
                         turn.run_params(event_tx, Arc::clone(&context)),
                     )
