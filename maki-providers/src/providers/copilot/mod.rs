@@ -886,11 +886,10 @@ mod tests {
     use std::env;
 
     use maki_config::providers::{ProviderDef, ProvidersConfig};
-    use tempfile::TempDir;
 
     use super::*;
     use crate::spec::ProviderRegistry;
-    use crate::test_support::{Canned, Requests, isolated_home, serve};
+    use crate::test_support::{Canned, IsolatedHome, Requests, isolated_home, serve};
     use crate::{ContentBlock, Role, TokenUsage};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -960,7 +959,7 @@ mod tests {
 
     /// The mock is the HTTPS proxy, so each discovery shows up as a tunnel
     /// to the GraphQL host and nothing leaves the machine.
-    fn tunneled_copilot() -> (TempDir, Copilot, Requests) {
+    fn tunneled_copilot() -> (IsolatedHome, Copilot, Requests) {
         let home = isolated_home();
         let (proxy, requests) = serve(REFUSED_TUNNELS);
         // SAFETY: Nextest runs each test in its own process, and the mock's

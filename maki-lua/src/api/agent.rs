@@ -2485,7 +2485,11 @@ mod tests {
     async fn notify_reaches_a_subagent_by_its_task_id() {
         let lua = Lua::new();
         let parent = MakiId::generate();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        // The task registry is process-wide and keyed by the task id, so this
+        // test's task id is its own: the task of another test that carries the
+        // same name would be the one the notification reaches.
+        let task_id = format!("task-{}", MakiId::generate());
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(&task_id));
         ctx.session_id = Some(SessionRef::from(parent));
         let sess = native_session(&lua, &ctx).await;
         let mailbox = sess
@@ -2495,13 +2499,13 @@ mod tests {
             .mailbox
             .clone();
 
-        SessionMailbox::notify_task(parent, PARENT_ID, NUDGE.into(), None, true).unwrap();
+        SessionMailbox::notify_task(parent, &task_id, NUDGE.into(), None, true).unwrap();
 
         assert_eq!(mailbox.claim_wake().len(), 1);
         close(lua.clone(), sess.borrow().unwrap(), None)
             .await
             .unwrap();
-        assert!(SessionMailbox::notify_task(parent, PARENT_ID, NUDGE.into(), None, true).is_err());
+        assert!(SessionMailbox::notify_task(parent, &task_id, NUDGE.into(), None, true).is_err());
     }
 
     #[test_case(None, Ok(TOOL_OUTPUT.into()) ; "answer")]
@@ -3597,6 +3601,7 @@ mod tests {
     #[test_case(Some(STALE_SPEC) ; "stale_assignment_fails_instead_of_falling_back")]
     #[tokio::test]
     async fn task_model_selection_follows_the_tier_assignment(assigned: Option<&str>) {
+        let _tier = crate::api::TIER_LOCK.lock().await;
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
         ctx.model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
         let ctx = AgentContext::from(&ctx);

@@ -924,7 +924,7 @@ pub enum LoginPickerAction {
 #[cfg(test)]
 mod tests {
     use crossterm::event::KeyModifiers;
-    use maki_providers::test_support::isolated_home;
+    use maki_providers::test_support::{IsolatedHome, isolated_home};
     use test_case::test_case;
 
     use super::*;
@@ -1024,7 +1024,7 @@ mod tests {
     /// Seeds providers.toml and hands back the picker with its storage set.
     /// The home guard and config path come back too, so tests can open the
     /// picker or inspect the file after a step ran.
-    fn picker_with_config(seeded: &str) -> (tempfile::TempDir, std::path::PathBuf, LoginPicker) {
+    fn picker_with_config(seeded: &str) -> (IsolatedHome, std::path::PathBuf, LoginPicker) {
         let home = isolated_home();
         let config_dir = maki_storage::paths::config_dir().expect("config dir");
         std::fs::create_dir_all(&config_dir).expect("config dir");
@@ -1038,7 +1038,7 @@ mod tests {
     fn endpoint_picker(
         seeded: &str,
         input: &str,
-    ) -> (tempfile::TempDir, std::path::PathBuf, LoginPicker) {
+    ) -> (IsolatedHome, std::path::PathBuf, LoginPicker) {
         let (home, config_dir, mut picker) = picker_with_config(seeded);
         picker.step = Step::EditEndpoint {
             input: TextBuffer::new(input.to_owned()),

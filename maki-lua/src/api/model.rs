@@ -436,6 +436,7 @@ mod tests {
     /// plugin can hand the spec straight to `set`.
     #[tokio::test]
     async fn tier_returns_the_assigned_model() {
+        let _guard = crate::api::TIER_LOCK.lock().await;
         let (lua, tier, spec) = assign_tier(SPEC, ModelTier::Strong);
         let (val, err) = eval(&lua, "return model.tier('strong')").await;
         clear_tier(tier, spec);
@@ -449,6 +450,7 @@ mod tests {
     /// get, flagged so a plugin can tell it from a real pick.
     #[tokio::test]
     async fn tier_without_an_assignment_falls_back_to_the_default() {
+        let _guard = crate::api::TIER_LOCK.lock().await;
         let (val, err) = eval(
             &lua_with_model(None),
             "return model.tier('weak', 'anthropic')",
@@ -462,6 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn tier_with_nothing_to_resolve_answers_nil() {
+        let _guard = crate::api::TIER_LOCK.lock().await;
         let (val, err) = eval(&lua_with_model(None), "return model.tier('compaction')").await;
         assert_eq!((val, err), (Json::Null, None));
     }
@@ -481,6 +484,7 @@ mod tests {
     /// fetched and the test stays off the network.
     #[tokio::test]
     async fn tier_with_a_stale_assignment_returns_an_error_pair() {
+        let _guard = crate::api::TIER_LOCK.lock().await;
         let (lua, tier, spec) = assign_tier("removed-model", ModelTier::Weak);
         let (val, err) = eval(&lua, "return model.tier('weak')").await;
         clear_tier(tier, spec);

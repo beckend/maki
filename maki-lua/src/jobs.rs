@@ -1288,6 +1288,8 @@ mod tests {
 
     const TEST_PLUGIN: &str = "test-plugin";
     const JOB_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long a test waits for a job to produce the event it reads.
+    const JOB_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
     const JOB_POLL_INTERVAL: Duration = Duration::from_millis(10);
     #[cfg(unix)]
     const EXIT_WITHOUT_REAP: &str =
