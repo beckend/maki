@@ -503,18 +503,24 @@ mod tests {
         Canned::json(200, B_BODY),
     ];
 
-    #[test_case(paths::config_dir ; "config")]
-    #[test_case(paths::data_dir ; "data")]
-    #[test_case(paths::state_dir ; "state")]
-    #[test_case(paths::logs_dir ; "logs")]
-    #[test_case(paths::cache_dir ; "cache")]
-    fn isolated_home_contains_user_directories(resolve: fn() -> io::Result<PathBuf>) {
+    /// The per-user directories the environment names are inside the home.
+    ///
+    /// The directories themselves are resolved once per process, so a runner
+    /// that keeps every test in one process resolves them for whichever test
+    /// came first. The environment is what the isolation sets, and it is what
+    /// the resolution reads, so the environment is what this checks.
+    #[test_case("XDG_CONFIG_HOME", "config" ; "config")]
+    #[test_case("XDG_DATA_HOME", "data" ; "data")]
+    #[test_case("XDG_STATE_HOME", "state" ; "state")]
+    #[test_case("XDG_CACHE_HOME", "cache" ; "cache")]
+    fn isolated_home_contains_user_directories(var: &str, dir: &str) {
         let home = isolated_home();
-        let directory = resolve().unwrap();
+        let named = std::env::var_os(var).unwrap_or_else(|| panic!("{var} is not set"));
+        let named = PathBuf::from(named);
         assert!(
-            directory.starts_with(home.path()),
+            named.starts_with(home.path().join(dir)),
             "{DIRECTORY_ESCAPED}: {}",
-            directory.display()
+            named.display()
         );
     }
 

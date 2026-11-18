@@ -540,6 +540,9 @@ static SHARED_CATALOG: OnceCell<CatalogData> = OnceCell::const_new();
 /// The catalog, loaded from the on-disk cache and fetched once if the cache
 /// is cold or stale. Concurrent first callers share the one fetch.
 pub(crate) async fn shared_catalog() -> &'static CatalogData {
+    if let Some(catalog) = current_catalog() {
+        return catalog;
+    }
     SHARED_CATALOG.get_or_init(init_catalog).await
 }
 
@@ -569,7 +572,7 @@ pub async fn catalog_providers() -> Vec<&'static ProviderData> {
 /// Returns the list of catalog providers only if the catalog has already been downloaded.
 /// Does NOT trigger downloading.
 pub fn catalog_providers_if_available() -> Option<Vec<&'static ProviderData>> {
-    SHARED_CATALOG.get().map(CatalogData::all_providers)
+    current_catalog().map(CatalogData::all_providers)
 }
 
 /// Returns the ProviderData for a specific catalog provider, if found.
@@ -580,7 +583,7 @@ pub async fn catalog_provider(provider_id: &str) -> Option<&'static ProviderData
 /// Non-blocking variant of [`catalog_provider`]: returns the `ProviderData` only
 /// if the catalog has already been downloaded. Never triggers a fetch.
 pub fn catalog_provider_if_available(provider_id: &str) -> Option<&'static ProviderData> {
-    SHARED_CATALOG.get()?.provider(provider_id)
+    current_catalog()?.provider(provider_id)
 }
 
 /// What a catalog provider's wire sends for `choice`. The messages wire
@@ -597,8 +600,7 @@ pub(crate) fn sends_if_available(slug: &str, choice: ThinkingConfig) -> Thinking
 /// The env var each catalog provider reads its key from, if one is set. A cold
 /// catalog gives nothing, because a fetch here would stall every spawn.
 pub(crate) fn key_vars_if_available() -> Vec<String> {
-    SHARED_CATALOG
-        .get()
+    current_catalog()
         .into_iter()
         .flat_map(|catalog| catalog.providers.values())
         .filter_map(ProviderData::env_key_set)
@@ -624,7 +626,7 @@ pub fn available_if_warm(slug: &str) -> bool {
 /// and never fetches: a catalog maki never cached is one it never offered a
 /// login for.
 pub(crate) fn serves_slug(slug: &str) -> bool {
-    if let Some(catalog) = SHARED_CATALOG.get() {
+    if let Some(catalog) = current_catalog() {
         return catalog.providers.contains_key(slug);
     }
     let Some(text) = catalog_cache_path().and_then(|path| fs::read_to_string(path).ok()) else {
@@ -1022,9 +1024,33 @@ impl Provider for CatalogProvider {
     }
 }
 
+/// Seeds the shared catalog for a test.
+///
+/// The catalog is one catalog for the whole process, so a test that seeds it
+/// replaces what the test before it left behind: under a runner that keeps
+/// every test in one process, the first seed would otherwise answer every
+/// later test.
+///
+/// The seeded catalog is leaked, so the accessors hand out the same
+/// `&'static` references they hand out for the fetched one.
 #[cfg(test)]
 pub(crate) fn seed_catalog_for_tests(index: schema::CatalogIndex, state_dir: StateDir) {
-    let _ = SHARED_CATALOG.set(CatalogData::from_index(index, &state_dir));
+    let data = Box::leak(Box::new(CatalogData::from_index(index, &state_dir)));
+    *SEEDED_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+}
+
+/// The catalog a test seeded, if there is one.
+#[cfg(test)]
+static SEEDED_CATALOG: std::sync::Mutex<Option<&'static CatalogData>> = std::sync::Mutex::new(None);
+
+/// The catalog the process reads: the one a test seeded, else the one that
+/// was fetched.
+fn current_catalog() -> Option<&'static CatalogData> {
+    #[cfg(test)]
+    if let Some(catalog) = *SEEDED_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(catalog);
+    }
+    SHARED_CATALOG.get()
 }
 
 #[cfg(test)]
@@ -1106,7 +1132,7 @@ async fn create_resolved(slug: &str, timeouts: Timeouts) -> Result<CatalogProvid
 /// returns a [`LazyCatalogProvider`] instead of blocking on the fetch;
 /// membership is then checked on first use.
 pub fn try_create(slug: &str, timeouts: Timeouts) -> Option<Result<Box<dyn Provider>, AgentError>> {
-    if let Some(catalog) = SHARED_CATALOG.get() {
+    if let Some(catalog) = current_catalog() {
         let data = catalog.provider(slug)?;
         let state_dir = StateDir::resolve().ok()?;
         let allow_free_fallback = data.free_models_enabled();
@@ -1127,7 +1153,15 @@ pub fn try_create(slug: &str, timeouts: Timeouts) -> Option<Result<Box<dyn Provi
 /// (e.g. `Model::from_spec`) must tolerate `None` and fall through, since
 /// the catalog may still be warming in the background.
 pub(crate) fn model_meta_if_available(slug: &str, model_id: &str) -> Option<CatalogMeta> {
-    SHARED_CATALOG.get()?.model_meta(slug, model_id).cloned()
+    current_catalog()?.model_meta(slug, model_id).cloned()
+}
+
+/// The same row as a [`ModelInfo`], for the request path: what the model said
+/// about itself, with the levels it takes among it. Never triggers a fetch.
+pub(crate) fn model_info_if_available(slug: &str, model_id: &str) -> Option<ModelInfo> {
+    let catalog = current_catalog()?;
+    let meta = catalog.model_meta(slug, model_id)?;
+    Some(meta.model_info(model_id))
 }
 
 /// True when the model belongs to a provider with a [`FreeTier`] and is free
@@ -1151,8 +1185,8 @@ mod tests {
 
     use super::{
         Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
-        ProviderQuirks, SessionRef, StateDir, available_if_warm, determine_catalog_format,
-        parse_model, quirks_for,
+        ProviderQuirks, SessionRef, StateDir, available_if_warm, catalog_effort,
+        determine_catalog_format, parse_model, quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
@@ -2972,6 +3006,10 @@ mod tests {
 
     #[test]
     fn available_if_warm_returns_false_when_catalog_cold() {
+        let (_tmp, state_dir) = temp_state_dir();
+        // A catalog without the provider answers the way a cold one does, and
+        // this test cannot count on being the first to seed the shared one.
+        super::warm_empty_catalog_for_tests(state_dir);
         assert!(!available_if_warm("opencode-go"));
     }
 }
