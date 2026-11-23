@@ -27,6 +27,11 @@ max_output_tokens = 131072
 context_window = 200000
 pricing = { input = 1.2, output = 5.0, cache_write = 0.0, cache_read = 0.3 }
 
+# GLM-5.4 ships on the coding plan only: docs.z.ai lists no pay as you go
+# price for it yet, so its row states none and models.dev supplies the rate
+# once pay-as-you-go lists it. It reads images, the first GLM flagship to, so
+# it needs its own row: on the `glm-5` row it inherits `vision = false` and
+# maki drops every picture out of the request.
 [[model]]
 prefixes = ["glm-5.4"]
 tier = "strong"
