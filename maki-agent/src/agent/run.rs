@@ -824,7 +824,7 @@ impl<'h> Agent<'h> {
                 opts: self.opts,
                 output_budget: self.config.max_turn_output,
                 session_id: self.session_id.as_ref(),
-                retry: self.timeouts.retry,
+                retry: self.retry_policy(),
             },
             Some(self.gauge),
             &self.event_tx,
