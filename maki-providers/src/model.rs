@@ -232,6 +232,9 @@ impl ModelPricing {
     }
 }
 
+/// The model family, which decides the effort vocabulary the model
+/// takes: GLM names its levels in `reasoning_effort` and takes only the ones
+/// its own documentation lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelFamily {
@@ -241,6 +244,21 @@ pub enum ModelFamily {
     Glm,
     Gpt,
     Synthetic,
+}
+
+impl ModelFamily {
+    pub fn supports_tool_examples(self) -> bool {
+        match self {
+            Self::Claude | Self::Gpt | Self::Synthetic => true,
+            Self::Generic | Self::Gemini | Self::Glm => false,
+        }
+    }
+
+    /// Fallback for models missing from the static tables; per-model truth
+    /// lives in `ModelEntry::supports_vision`.
+    pub fn supports_vision(self) -> bool {
+        matches!(self, Self::Claude | Self::Gpt | Self::Gemini)
+    }
 }
 
 /// One model as a declaration states it, whoever declared it: a curated row
