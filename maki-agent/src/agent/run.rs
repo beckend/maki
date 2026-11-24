@@ -49,6 +49,11 @@ use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_storage::id::SessionRef;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
+/// A provider that refuses the same request over and over is not having an
+/// outage, it is refusing the payload, and the agent can only fix that if it
+/// hears what the provider said. Two wakes are enough: a third means the
+/// request is beyond what the agent can put right.
+const MAX_REJECTION_WAKES: u32 = 2;
 /// One compaction is the whole remedy for an overflowing prompt, so a second
 /// overflow in a row means it did not help and retrying only burns a summary.
 const MAX_OVERFLOW_RECOVERIES: u32 = 1;
@@ -206,6 +211,7 @@ pub struct Agent<'h> {
     reauth: bool,
     reauth_attempts: u32,
     overflow_recoveries: u32,
+    rejections: u32,
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
@@ -264,6 +270,7 @@ impl<'h> Agent<'h> {
             reauth: false,
             reauth_attempts: 0,
             overflow_recoveries: 0,
+            rejections: 0,
             opts: RequestOptions::default(),
             session_id: params.session_id,
             background_for: params.background_for,
@@ -858,6 +865,9 @@ impl<'h> Agent<'h> {
             }
             Err(StreamError::Refused(e)) => {
                 return self.recover_refused_body(e);
+            }
+            Err(StreamError::Rejected(e)) => {
+                return self.wake_after_rejection(e);
             }
             Err(StreamError::Other(e)) => {
                 error!(error = %e, model = %self.model.id, self.num_turns, "stream_message failed");
