@@ -473,22 +473,32 @@ impl<'a> ModelSources<'a> {
     }
 }
 
-impl ModelFamily {
-    pub fn supports_tool_examples(self) -> bool {
-        match self {
-            ModelFamily::Claude | ModelFamily::Gpt | ModelFamily::Synthetic => true,
-            ModelFamily::Generic | ModelFamily::Gemini | ModelFamily::Glm => false,
-        }
-    }
-
-    /// Fallback for models missing from the static tables; per-model truth
-    /// lives in `ModelEntry::supports_vision`.
-    pub fn supports_vision(self) -> bool {
-        matches!(self, Self::Claude | Self::Gpt | Self::Gemini)
+/// The dialect a model of this family speaks, where the family has one:
+/// GLM names its levels in `reasoning_effort` and takes only the levels its
+/// own documentation lists, so a protocol's generic ladder would send it one
+/// it refuses.
+pub fn family_effort_dialect(family: ModelFamily) -> Option<&'static EffortDialect<'static>> {
+    match family {
+        ModelFamily::Glm => Some(&dialect::GLM),
+        _ => None,
     }
 }
 
+/// The dialect a model speaks, when it names one. A model whose id names a
+/// family that has a dialect speaks that one wherever it is served: a GLM
+/// model behind a gateway still takes its levels in `reasoning_effort`, and a
+/// protocol that knows nothing of that would send a budget instead, which the
+/// model never reads.
+pub fn model_effort_dialect(model: &Model) -> Option<&'static EffortDialect<'static>> {
+    if model.id.starts_with(GLM_ID_PREFIX) {
+        return Some(&dialect::GLM);
+    }
+    family_effort_dialect(model.family)
+}
+
 const FAST_PROVIDER: &str = "anthropic";
+/// The id prefix a GLM model carries, wherever it is served.
+const GLM_ID_PREFIX: &str = "glm-";
 
 /// Who vouches that an endpoint loads deferred tools.
 #[derive(Debug, PartialEq, Eq)]
@@ -2377,8 +2387,8 @@ mod tests {
     }
 
     /// The badge follows a provider's fixed dialect too, not only discovery.
-    #[test_case("zai/glm-5.3", Effort::Low, Effort::High ; "below_the_lowest_takes_the_lowest")]
-    #[test_case("zai/glm-5.3", Effort::Max, Effort::XHigh ; "above_the_top_takes_the_top")]
+    #[test_case("zai/glm-5.3", Effort::Minimal, Effort::Low ; "below_the_lowest_takes_the_lowest")]
+    #[test_case("zai/glm-5.3", Effort::Max, Effort::Max ; "above_the_top_takes_the_top")]
     #[test_case("anthropic/claude-sonnet-4-5", Effort::Low, Effort::Low ; "an_api_that_takes_it_keeps_it")]
     fn shown_is_the_level_the_provider_sends(spec: &str, picked: Effort, sent: Effort) {
         let model = Model::from_spec(spec).unwrap();
