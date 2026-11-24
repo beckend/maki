@@ -22,6 +22,9 @@ pub enum RetryKind {
     /// 5xx and network failures on a connection that was made. Nothing came
     /// back, so trying again only costs time.
     Transient,
+    /// The service is busy and says so (a 529). The work is still queued
+    /// behind the model, so waiting it out is the answer.
+    Overloaded,
     /// A connection that was never established: refused, a host name that
     /// does not resolve, a handshake that failed, or a proxy that refused the
     /// tunnel.
@@ -66,12 +69,13 @@ enum Budget {
     Connect,
 }
 
-const BUDGETS: usize = 5;
+const BUDGETS: usize = 6;
 
 impl Budget {
     fn of(kind: RetryKind, hint: Option<Duration>) -> Self {
         match kind {
             RetryKind::Transient => Self::Transient,
+            RetryKind::Overloaded => Self::Overloaded,
             RetryKind::Connect => Self::Connect,
             RetryKind::RateLimit if hint.is_some() => Self::HintedRateLimit,
             RetryKind::RateLimit => Self::RateLimit,
