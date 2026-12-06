@@ -10042,7 +10042,7 @@ function M.cut(view, out: string, reason: string, timeout_secs: number, started_
 
 --- Like `cut` for a timed-out command that was handed to the run hub instead
 --- of being killed. Not an error: the process is alive and owns {handle}.
-function M.promoted(view, out, handle, timeout_secs)
+function M.promoted(view, out: string, handle: string, timeout_secs: number)
 ```
 
 ### `require("maki.provider_parse")`

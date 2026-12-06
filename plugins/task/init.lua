@@ -117,7 +117,10 @@ local function delegate(input, ctx, subagent_type)
     local views, wait_err = maki.run.wait(ctx, { ids = { run.handle }, timeout_secs = 600 })
     if wait_err then
       -- The task was cancelled (Esc): the native run would otherwise go on.
-      maki.run.stop(ctx, { ids = { run.handle }, wait_secs = 0 })
+      -- Best effort: the run may already be gone, and the handler can be
+      -- abandoned before this cleanup runs, so the answer is dropped on
+      -- purpose.
+      _ = maki.run.stop(ctx, { ids = { run.handle }, wait_secs = 0 })
       return { llm_output = "sub-agent error: " .. wait_err, is_error = true }
     end
     view = views[1]

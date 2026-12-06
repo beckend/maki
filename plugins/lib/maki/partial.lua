@@ -45,7 +45,7 @@ local PROMOTED_FMT = "[timed out after %ds; still running as %s, use wait or run
 
 --- Like `cut` for a timed-out command that was handed to the run hub instead
 --- of being killed. Not an error: the process is alive and owns {handle}.
-function M.promoted(view, out, handle, timeout_secs)
+function M.promoted(view, out: string, handle: string, timeout_secs: number)
   local marker = PROMOTED_FMT:format(timeout_secs, handle, out ~= "" and SOME_OUTPUT or NO_OUTPUT)
   if out == "" then
     view:clear()
