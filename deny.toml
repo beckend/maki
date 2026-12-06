@@ -5,9 +5,10 @@ all-features = true
 yanked = "deny"
 # Only direct dependencies: a transitive crate going unmaintained shouldn't block a bump.
 unmaintained = "workspace"
-ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes through aws-config, whose releases still pin p256 0.13" },
-]
+# RUSTSEC-2026-0387 (crypto-bigint 0.5 through aws-config's p256 0.13) used to
+# be ignored here. The graph has moved on to crypto-bigint 0.7 and p256 0.14,
+# so the advisory matches nothing and the ignore only made the check fail on
+# an advisory that is not there.
 
 [licenses]
 allow = [
