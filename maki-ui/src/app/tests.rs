@@ -13,9 +13,11 @@ use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
     BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
     test_model,
@@ -37,12 +39,15 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
-    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{Effect, PermissionRule, PermissionsConfig, PluginsConfig, ToolKey, UiConfig};
+use maki_config::{
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -136,6 +141,10 @@ const MODE_CHANGED_EVENT: &str = "ModeChanged";
 const NORMAL_MODE_TEXT: &str = "ab\\";
 const PASTED: &str = "pasted ";
 const PLAN_DRAFT_PATH: &str = "/tmp/plan.md";
+const PLAN_FILE_NAME: &str = "plan.md";
+const PLAN_V1: &str = "# Plan\n\n- step one";
+const PLAN_V2: &str = "# Plan\n\n- step two";
+const TURN_FAILED: &str = "the provider went away";
 /// The draft of the session a tab switch loads, which is not the one the
 /// abandoned pick was made against.
 const OTHER_PLAN_DRAFT_NAME: &str = "other-plan.md";
@@ -152,6 +161,8 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
+/// A session cap that must not ride into the next session.
+const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
@@ -195,7 +206,7 @@ fn build_app_with_lua(
     build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
 }
 
-fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
+pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
     Arc::new(PermissionManager::new(
         PermissionsConfig {
             yolo,
@@ -456,6 +467,7 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
         message: Default::default(),
         usage,
         model: model.into(),
+        provider: Default::default(),
         cost,
         subsidised_list_cost: None,
         context_size: None,
@@ -795,7 +807,7 @@ fn toggle_mode_state_machine() {
     assert_eq!(app.state.mode, Mode::Plan);
     assert_eq!(app.state.plan.path().unwrap(), first_path);
 
-    app.state.plan.mark_ready();
+    app.state.plan.offer(PLAN_V1);
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Build);
     assert!(app.state.plan.is_ready());
@@ -807,34 +819,6 @@ fn toggle_mode_state_machine() {
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
     assert_eq!(app.state.plan.path().unwrap(), first_path);
-}
-
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), true  ; "write_matching")]
-#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, true  ; "edit_matching")]
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false ; "write_non_matching")]
-fn tool_done_transitions_plan_to_ready(
-    output: ToolOutput,
-    written_path: Option<String>,
-    expect_ready: bool,
-) {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
-    app.status = Status::Streaming;
-    app.run_id = 1;
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(output),
-        is_error: false,
-        annotation: None,
-        written_path,
-        backgrounded: false,
-    }))));
-
-    assert_eq!(app.state.plan.is_ready(), expect_ready);
 }
 
 #[test]
@@ -1155,7 +1139,8 @@ fn ctrl_c_closes_palette() {
 }
 
 /// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by.
+/// `agent.user_message` just to see it go by. It fires when the agent says
+/// the run started, so a turn queued behind another starts after it.
 #[test]
 fn turn_start_carries_what_the_user_typed() {
     const TYPED: &str = "fix the parser";
@@ -1163,6 +1148,16 @@ fn turn_start_carries_what_the_user_typed() {
     let probe = probe_events(&mut app);
 
     app.start_from_queue(&queued_msg(TYPED));
+    let run_id = app.run_id;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: run_id,
+                text: TYPED.into(),
+            },
+        },
+        run_id,
+    ));
 
     let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
     assert_eq!(event, "TurnStart");
@@ -1198,7 +1193,7 @@ fn reset_session_clears_plan() {
     app.state.token_usage.input = 500;
     app.chats[0].context_size = 1000;
     app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
@@ -1233,8 +1228,9 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.fast = true;
     app.state.workflow = true;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
+    app.state.context_window = Some(CAPPED_CONTEXT);
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
     app.permissions.load_session_rules(vec![session_rule()]);
@@ -1441,37 +1437,54 @@ fn reset_session_clears_drafting_plan_in_build_mode() {
     assert_eq!(app.state.plan, PlanState::None);
 }
 
-/// A retried write hits the same transition again, and the plugin still gets
-/// one event with the draft path it needs to open.
+/// The model often writes the plan and keeps polishing it, so the end of one
+/// turn shows nothing while more work may be queued. Once the agent is done
+/// the plan is shown. A turn that leaves it alone shows nothing, so answering
+/// a question does not pop a closed form back, and a changed plan is shown
+/// again.
 #[test]
-fn plan_ready_fires_once_per_draft() {
+fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    let path = app.state.plan.path().unwrap().display().to_string();
+    app.status = Status::Streaming;
+    app.run_id = 1;
 
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
-    app.transition_plan(PlanTrigger::WriteDone);
+    end_turn(&mut app);
+    assert!(!app.plan_form.is_visible(), "more work may be queued");
 
-    let (event, data) = probe.try_recv_autocmd().expect("PlanReady fired");
-    assert_eq!(event, PLAN_READY_EVENT);
-    assert_eq!(data["path"], serde_json::json!(PLAN_DRAFT_PATH));
-    assert!(
-        probe.try_recv_autocmd().is_none(),
-        "second WriteDone must not re-emit"
-    );
+    app.on_queue_drained();
+    assert!(app.plan_form.is_visible());
+    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    drain_turn(&mut app);
+    assert!(!app.plan_form.is_visible());
+    assert!(plan_ready_paths(&probe).is_empty());
+
+    rewrite_plan(&app, PLAN_V2);
+    drain_turn(&mut app);
+    assert!(app.plan_form.is_visible());
+    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
+    assert_eq!(plan_cards(&app), [PLAN_V1, PLAN_V2]);
 }
 
-#[test]
-fn plan_ready_does_not_fire_outside_plan_mode() {
+/// After an error the user has that to deal with first, and build mode has
+/// no plan to review.
+#[test_case(|app: &mut App| app.state.mode = Mode::Build ; "in_build_mode")]
+#[test_case(|app: &mut App| app.status = Status::error(TURN_FAILED.into()) ; "after_an_error")]
+fn no_plan_is_offered(setup: fn(&mut App)) {
     let mut app = test_app();
     let probe = probe_events(&mut app);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    setup(&mut app);
 
-    app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.on_queue_drained();
 
-    assert!(probe.try_recv_autocmd().is_none());
+    assert!(!app.plan_form.is_visible());
+    assert!(!app.state.plan.is_ready());
+    assert!(plan_ready_paths(&probe).is_empty());
 }
 
 /// With nothing layering the plan form there is nothing to ask, so a stock
@@ -1485,25 +1498,25 @@ fn an_unlayered_plan_form_opens_without_asking(hosted: bool) {
         app.lua_event_handle = handle;
         probe
     });
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.offer_plan_revision();
 
     assert!(app.plan_form.is_visible());
     assert!(app.plan_answers.form.is_none(), "nothing to wait for");
 }
 
 /// With a layer on the slot the form waits for the chain instead of flashing
-/// open in front of whatever the plugin is about to draw.
+/// open in front of whatever the plugin is about to draw. That goes for a
+/// form still up for an older revision too.
 #[test]
 fn a_layered_plan_form_waits_for_the_slots() {
     let mut app = test_app();
     let (handle, _probe) = maki_lua::test_support::probed_event_handle_layering_plan_form();
     app.lua_event_handle = handle;
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.plan_form.on_plan_ready();
 
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.offer_plan_revision();
 
     assert!(!app.plan_form.is_visible(), "the chains answer first");
     assert!(app.plan_answers.form.is_some());
@@ -1633,8 +1646,8 @@ fn awaiting_plan_action(
 #[test]
 fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Proceed).unwrap();
@@ -1654,7 +1667,7 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
 fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Vetoed).unwrap();
@@ -1675,7 +1688,7 @@ fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
 fn a_plugin_row_handler_that_failed_is_flashed() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Failed).unwrap();
@@ -1753,8 +1766,8 @@ fn plan_pick_action(pick: u64, answer: oneshot::Receiver<PlanActionOutcome>) -> 
 #[test]
 fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1782,6 +1795,31 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     );
 }
 
+/// A row handler that starts its own run has taken the session over, so the
+/// Implement its row kept must not start a second run when the handler says
+/// yes. A menu the chain is still building is for the plan the run leaves
+/// alone, so it still shows once the run ends.
+#[test]
+fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
+    let mut app = test_app();
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
+    let outcome_tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
+    let menu_tx = awaiting_plan_form(&mut app);
+
+    let SubmitOutcome::Started(_) = app.submit_prompt(queued_msg("go")) else {
+        panic!("a raw prompt must start a run");
+    };
+    let _ = outcome_tx.send(PlanActionOutcome::Proceed);
+    let _ = menu_tx.send(Some(plan_menu(vec![])));
+    let _ = app.tick();
+    app.status = Status::Idle;
+
+    assert_eq!(app.state.mode, Mode::Plan, "implemented a second time");
+    assert!(app.plan_form_active());
+    assert_eq!(app.status_bar.flash_text(), None);
+}
+
 /// A `/new` while a handler is parked: the draft the row was picked from is
 /// gone and the session it would implement in is not the one the user picked
 /// in, so the answer submits nothing.
@@ -1789,7 +1827,7 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
 fn a_pick_answered_after_a_session_reset_submits_nothing() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1828,7 +1866,7 @@ fn a_pick_answered_after_a_session_reset_submits_nothing() {
 fn a_pick_answered_after_another_session_loaded_submits_nothing() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1867,7 +1905,7 @@ fn a_pick_answered_after_another_session_loaded_submits_nothing() {
     );
     assert_eq!(
         app.state.plan,
-        PlanState::Ready(other_draft),
+        restored_plan(other_draft),
         "and keeps the draft it was loaded with"
     );
 }
@@ -1935,14 +1973,13 @@ fn the_plan_action_fallback_outlasts_the_handler_budget() {
 #[test]
 fn a_new_draft_flashes_the_pick_it_retires() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
     app.plan_answers.action = Some(plan_pick_action(pick, parked));
 
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.offer_plan_revision();
 
     assert!(
         app.plan_answers.action.is_none(),
@@ -1972,7 +2009,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
 fn set_mode_build_then_prompt_reaches_build_mode() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
     app.set_mode(Mode::Build);
 
@@ -1992,7 +2029,7 @@ fn set_mode_build_then_prompt_reaches_build_mode() {
 fn prompting_without_set_mode_stays_in_plan_mode() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
     let actions = app.handle_submit(Submission {
         text: "Implement the plan".to_owned(),
@@ -2014,7 +2051,7 @@ fn load_session_clears_plan() {
     app.state.session_mut().save(&claim, &app.storage).unwrap();
     let session = AppSession::load(app.state.session.id, &app.storage).unwrap();
     app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Ready(PathBuf::from("old-plan.md"));
+    app.state.plan = restored_plan("old-plan.md");
     app.apply_loaded_session(OpenSession { session, claim }, &test_model());
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan.path(), None);
@@ -2202,7 +2239,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -2219,7 +2256,7 @@ fn session_cost_sums_what_each_model_recorded() {
     let stored: f64 = app
         .state
         .session
-        .usage_by_model()
+        .usage_by_spec()
         .values()
         .filter_map(|u| u.cost)
         .sum();
@@ -2251,7 +2288,7 @@ fn reset_session_clears_the_bill_and_the_model_breakdown() {
     app.reset_session();
 
     assert_eq!(app.state.cost, None);
-    assert!(app.state.session.usage_by_model().is_empty());
+    assert!(app.state.session.usage_by_spec().is_empty());
 }
 
 /// `None` is what hides the cost, so an unpriced turn must leave the total
@@ -2277,7 +2314,11 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     let mut app = test_app();
     let mut stored = AppSession::new("test-model", "/tmp");
     stored.token_usage = RESTORED_TOKENS;
-    stored.add_model_usage(RESTORED_MODEL, RESTORED_TOKENS.billed(Some(RESTORED_COST)));
+    stored.add_model_usage(
+        RESTORED_MODEL,
+        "anthropic",
+        RESTORED_TOKENS.billed(Some(RESTORED_COST)),
+    );
 
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
     assert_eq!(app.state.cost, Some(RESTORED_COST));
@@ -2307,24 +2348,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -2380,7 +2413,7 @@ fn tool_inside_subagent_chat_gets_its_turn_usage() {
 }
 
 #[test]
-fn turn_complete_accumulates_usage_by_model() {
+fn turn_complete_accumulates_usage_by_spec() {
     let mut app = app_with_subagent();
 
     app.update(agent_msg(turn_complete(
@@ -2407,7 +2440,7 @@ fn turn_complete_accumulates_usage_by_model() {
         None,
     ));
 
-    let by_model = app.state.session.usage_by_model();
+    let by_model = app.state.session.usage_by_spec();
     assert_eq!(by_model.len(), 2);
     let main = &by_model["main-model"];
     assert_eq!(main.input, 100);
@@ -3281,7 +3314,10 @@ fn usage_quota_arriving_in_the_background_owes_a_frame() {
     let slot = Arc::clone(&app.usage_slot);
 
     assert_owes_one_frame(&mut app, || {
-        slot.store(Some(Arc::new(UsageFetchState::Loading)));
+        slot.store(Some(Arc::new(vec![ProviderQuota {
+            slug: "test".into(),
+            state: UsageFetchState::Loading,
+        }])));
     });
 }
 
@@ -4825,6 +4861,7 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     let opts = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
+        ..Default::default()
     };
     let mut info = subagent_info(TASK_ID, "research");
     info.opts = Some(opts);
@@ -4838,9 +4875,16 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names it only when it is news.
+#[test_case(false ; "other_model_is_annotated")]
+#[test_case(true  ; "parent_model_is_not_annotated")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(runs_parent_model: bool) {
     let mut app = test_app();
+    let model = if runs_parent_model {
+        app.state.model.spec()
+    } else {
+        SONNET_SPEC.to_owned()
+    };
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -4858,14 +4902,13 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    let expected = (!runs_parent_model).then_some(model.as_str());
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]
@@ -5680,6 +5723,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
         context_window: 0,
         summary: String::new(),
         duration_ms: 0,
+        plugin: None,
     }));
     app.checkpoint();
 
@@ -5723,7 +5767,7 @@ fn a_rewind_keeps_a_native_run_tab() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -5747,7 +5791,7 @@ fn a_rewind_keeps_a_native_run_tab() {
         "the run keeps working after the rewind"
     );
     assert!(
-        app.runs.find(HANDLE).is_some(),
+        app.native_runs.find(HANDLE).is_some(),
         "the picker has to show the run that goes on working"
     );
 }
@@ -6122,9 +6166,9 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     assert_eq!(app.input_box.buffer.value(), expected_input);
 }
 
-#[test_case(PlanState::None,                                       true  ; "no_plan")]
-#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")),     false ; "plan_drafting")]
-#[test_case(PlanState::Ready(PathBuf::from("/tmp/plan.md")),       false ; "plan_ready")]
+#[test_case(PlanState::None,                                   true  ; "no_plan")]
+#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")), false ; "plan_drafting")]
+#[test_case(restored_plan("/tmp/plan.md"),                      false ; "plan_ready")]
 fn open_editor(plan: PlanState, expect_flash: bool) {
     let mut app = test_app();
     let plan_path = plan.path().map(Path::to_path_buf);
@@ -6627,91 +6671,72 @@ fn flush_restored_queue_drops_recovery_snapshot() {
 
 // --- Plan form integration tests ---
 
-fn implement_msg(parallel: bool) -> String {
+fn implement_msg(app: &App, parallel: bool) -> String {
+    let path = app.state.plan.path().unwrap().display();
     if parallel {
-        format!("{IMPLEMENT_MSG_PREFIX} at `test-plan.md`. {IMPLEMENT_PARALLEL_HINT}")
+        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`. {IMPLEMENT_PARALLEL_HINT}")
     } else {
-        format!("{IMPLEMENT_MSG_PREFIX} at `test-plan.md`.")
+        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.")
     }
 }
 
-fn plan_app() -> App {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
+/// Puts {app} in plan mode on a plan file holding {content}, which lives as
+/// long as the returned dir.
+fn draft_plan(app: &mut App, content: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PLAN_FILE_NAME);
+    fs::write(&path, content).unwrap();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 42 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-    app
+    app.state.plan = PlanState::Drafting(path);
+    dir
 }
 
-#[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
-#[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
-fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.state.mode = mode;
-    app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain(
-            "wrote 42 bytes to /tmp/plans/test.md".into(),
-        )),
-        is_error: false,
-        annotation: None,
-        written_path: Some("/tmp/plans/test.md".into()),
-        backgrounded: false,
-    }))));
-    assert_eq!(app.plan_form.is_visible(), expect_form);
-    if expect_form {
-        assert!(app.state.plan.is_ready());
+fn rewrite_plan(app: &App, content: &str) {
+    fs::write(app.state.plan.path().unwrap(), content).unwrap();
+}
+
+/// What a resumed session brings back: ready, but never shown in this
+/// transcript.
+fn restored_plan(path: impl Into<PathBuf>) -> PlanState {
+    PlanState::Ready {
+        path: path.into(),
+        revision: None,
     }
 }
 
-#[test]
-fn done_event_does_not_open_plan_form() {
-    let mut app = test_app();
+/// The main turn ends and nothing is queued behind it.
+fn drain_turn(app: &mut App) {
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("test-plan.md"));
-    app.update(done_event());
-    assert!(!app.plan_form.is_visible());
+    end_turn(app);
+    app.on_queue_drained();
 }
 
-#[test]
-fn re_edit_keeps_plan_form_visible() {
-    let mut app = plan_app();
-    assert!(app.state.plan.is_ready());
-    assert!(app.plan_form.is_visible());
-
-    // Agent edits the plan again (second write to same path) — idempotent, stays Ready
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t2".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 50 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-    assert!(matches!(app.state.plan, PlanState::Ready(_)));
-    assert!(app.plan_form.is_visible());
+/// A plan offered at the end of its turn, with the form open on it.
+fn plan_app() -> (TempDir, App) {
+    let mut app = test_app();
+    let dir = draft_plan(&mut app, PLAN_V1);
+    drain_turn(&mut app);
+    (dir, app)
 }
 
+/// The paths of the `PlanReady` events fired since the last call.
+fn plan_ready_paths(probe: &RequestProbe) -> Vec<String> {
+    iter::from_fn(|| probe.try_recv_autocmd())
+        .filter(|(event, _)| event == PLAN_READY_EVENT)
+        .filter_map(|(_, data)| data["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The plan bodies the main transcript shows, oldest first.
+fn plan_cards(app: &App) -> Vec<&str> {
+    let chat = &app.chats[MAIN_CHAT];
+    (0..chat.message_count())
+        .filter_map(|index| chat.message_at(index))
+        .filter(|message| message.plan_path.is_some())
+        .map(|message| message.text.as_str())
+        .collect()
+}
 #[test_case(1, Mode::Build, true,  true  ; "clear_and_implement")]
 #[test_case(2, Mode::Build, false, true  ; "implement_keeps_context")]
 fn plan_form_menu_options(
@@ -6720,8 +6745,9 @@ fn plan_form_menu_options(
     has_new_session: bool,
     has_send_message: bool,
 ) {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
+    let expected_msg = implement_msg(&app, PlanForm::new().parallel());
 
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
@@ -6736,7 +6762,6 @@ fn plan_form_menu_options(
             .any(|a| matches!(a, Action::RestartAgent(h) if h.is_empty())),
         has_new_session
     );
-    let expected_msg = implement_msg(PlanForm::new().parallel());
     assert_eq!(
         actions
             .iter()
@@ -6747,12 +6772,12 @@ fn plan_form_menu_options(
 
 #[test]
 fn plan_form_implement_toggled_parallel() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
+    let expected_msg = implement_msg(&app, !PlanForm::new().parallel());
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    let expected_msg = implement_msg(!PlanForm::new().parallel());
     assert!(
         actions
             .iter()
@@ -6762,47 +6787,18 @@ fn plan_form_implement_toggled_parallel() {
 
 #[test]
 fn plan_form_open_editor() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
 
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(app.plan_form.is_visible());
-    assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == Path::new("test-plan.md")));
-}
-
-fn rewrite_plan(app: &mut App) {
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t2".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 99 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-}
-
-fn dismiss_plan_esc(app: &mut App) {
-    app.update(Msg::Key(key(KeyCode::Esc)));
-}
-
-#[test]
-fn rewrite_does_not_reopen_after_dismiss() {
-    let mut app = plan_app();
-    assert!(app.plan_form.is_visible());
-
-    dismiss_plan_esc(&mut app);
-    assert!(!app.plan_form.is_visible());
-    assert!(app.state.plan.is_ready());
-
-    rewrite_plan(&mut app);
-    assert!(!app.plan_form.is_visible());
-    assert!(app.state.plan.is_ready());
+    assert!(
+        matches!(&actions[..], [Action::OpenEditor(p)] if app.state.plan.path() == Some(p.as_path()))
+    );
 }
 
 #[test]
 fn ctrl_t_toggles_plan_form_in_plan_mode() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
 
     app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
@@ -6812,15 +6808,111 @@ fn ctrl_t_toggles_plan_form_in_plan_mode() {
     assert!(app.plan_form.is_visible());
 }
 
-#[test]
-fn ctrl_t_noop_when_plan_not_ready() {
+/// Esc in the middle of a turn leaves a plan nobody has seen. `<C-t>` shows
+/// it without paying for another model turn, and says so when there is no
+/// plan file.
+#[test_case(true  ; "a_plan_left_by_a_cancelled_turn")]
+#[test_case(false ; "no_plan_file")]
+fn ctrl_t_offers_the_plan_on_disk(written: bool) {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
-    assert!(!app.plan_form.is_visible());
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    if !written {
+        fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+    }
 
     app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
+
+    assert_eq!(app.plan_form.is_visible(), written);
+    assert_eq!(app.state.plan.is_ready(), written);
+    assert_eq!(
+        app.status_bar.flash_text(),
+        (!written).then_some(FLASH_NO_PLAN)
+    );
+}
+
+/// The plan may still change while a turn runs, so the form steps aside and
+/// the toggle does nothing until the turn ends.
+#[test]
+fn the_plan_form_waits_out_a_running_turn() {
+    let (_dir, mut app) = plan_app();
+    app.status = Status::Streaming;
+    assert!(!app.plan_form_active());
+
+    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
+    app.status = Status::Idle;
+
+    assert!(app.plan_form_active());
+}
+
+/// With the context kept, the plan the user just read sits right above, so
+/// it is printed again only if it changed. A cleared session starts empty and
+/// gets its own copy.
+#[test_case(2, None,          &[PLAN_V1]          ; "implement_keeps_the_offered_copy")]
+#[test_case(2, Some(PLAN_V2), &[PLAN_V1, PLAN_V2] ; "an_edited_plan_is_shown_again")]
+#[test_case(1, None,          &[PLAN_V1]          ; "a_cleared_session_gets_its_own_copy")]
+fn implementing_shows_the_plan_it_builds(downs: usize, edit: Option<&str>, cards: &[&str]) {
+    let (_dir, mut app) = plan_app();
+    if let Some(content) = edit {
+        rewrite_plan(&app, content);
+    }
+
+    for _ in 0..downs {
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(plan_cards(&app), cards);
+}
+
+/// Picking a plugin row closes the form, but the user still saw the plan. So
+/// a kept Implement does not print it again, and a turn that leaves it alone
+/// does not show it again.
+#[test_case(maki_lua::PlanRowAction::Implement ; "implement")]
+#[test_case(maki_lua::PlanRowAction::Refine    ; "refine")]
+fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
+    let (_dir, mut app) = plan_app();
+    let probe = probe_events(&mut app);
+    app.handle_plan_form_action(PlanFormAction::Plugin {
+        row: 0,
+        generation: PLAN_MENU_GENERATION,
+        then: Some(then),
+    });
+    let (tx, rx) = oneshot::channel();
+    app.plan_answers
+        .action
+        .as_mut()
+        .expect("the pick waits on its handler")
+        .answer = rx;
+    tx.send(PlanActionOutcome::Proceed).unwrap();
+    let _ = app.tick();
+
+    drain_turn(&mut app);
+
+    assert_eq!(plan_cards(&app), [PLAN_V1]);
+    assert!(plan_ready_paths(&probe).is_empty());
     assert!(!app.plan_form.is_visible());
+}
+
+/// A plan deleted after it was shown must change nothing, above all not clear
+/// the session that wrote it.
+#[test_case(1 ; "clear_and_implement")]
+#[test_case(2 ; "implement")]
+fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
+    let (_dir, mut app) = plan_app();
+    let session = app.state.session.id;
+    fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+
+    for _ in 0..downs {
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
+    assert_eq!(app.state.mode, Mode::Plan);
+    assert!(app.state.plan.is_ready());
+    assert_eq!(app.state.session.id, session);
 }
 
 const TAB_TOOK_THE_OWNER_BELOW: &str =
@@ -7207,7 +7299,7 @@ fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
 /// same prompts up, yet it is not the form they were typed at.
 #[test]
 fn held_keys_never_reach_a_plan_form_opened_again() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
@@ -8059,6 +8151,139 @@ fn open_theme(app: &mut App) {
 
 fn open_mcp(app: &mut App) {
     app.execute_command(cmd("/mcp"), 0);
+}
+
+fn open_permissions(app: &mut App) {
+    app.permissions.load_session_rules(vec![session_rule()]);
+    app.execute_command(cmd("/permissions"), 0);
+}
+
+/// An empty scope list is a reason to open the picker, not to flash past it.
+#[test]
+fn permissions_opens_even_without_any_rule() {
+    let mut app = test_app();
+
+    app.execute_command(cmd("/permissions"), 0);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permissions);
+}
+
+#[test]
+fn deleting_a_session_rule_persists_without_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        rule,
+        RuleLayer::Session,
+    )));
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let loaded = AppSession::load(id, &dir).unwrap();
+    assert!(loaded.meta.session_rules.is_empty());
+}
+
+/// An "always" answer saves the rule in the file *and* for the session, and a
+/// reload hands the session over with its rules, so a viewer that removed only
+/// the file entry would leave the rule in force. Other tabs carry their own
+/// copy, which the event loop drops from them on the way to the reload.
+fn saved_rule_leaves_nothing_behind(
+    file: &str,
+    from_file: PermissionRule,
+    from_answer: PermissionRule,
+    needle: &str,
+) {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join(PERMISSIONS_TOML), file).unwrap();
+    let mut app = test_app();
+    app.permissions.load_session_rules(vec![from_answer]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        from_file.clone(),
+        RuleLayer::Global,
+    )));
+
+    assert_eq!(
+        app.saved_rule_removals,
+        vec![from_file],
+        "the event loop never hears that the rule was removed"
+    );
+
+    assert!(
+        app.permissions.session_rules_snapshot().is_empty(),
+        "the reload would have brought the session copy back"
+    );
+    assert!(
+        !std::fs::read_to_string(config.join(PERMISSIONS_TOML))
+            .unwrap()
+            .contains(needle)
+    );
+}
+
+fn saved_tool_rule(tool: &str, scope: Option<&str>, effect: Effect) -> PermissionRule {
+    PermissionRule {
+        tool: ToolKey::parse(tool).unwrap(),
+        scope: scope.map(str::to_string),
+        effect,
+    }
+}
+
+#[test]
+fn removing_a_saved_rule_drops_its_session_copy() {
+    let rule = saved_tool_rule("bash", Some("git *"), Effect::Allow);
+    saved_rule_leaves_nothing_behind("[bash]\nallow = [\"git *\"]\n", rule.clone(), rule, "git *");
+}
+
+/// The session copy of an MCP answer carries the `*` scope, while the rule read
+/// back from the file carries none.
+#[test]
+fn removing_a_saved_mcp_rule_drops_its_wildcard_session_copy() {
+    saved_rule_leaves_nothing_behind(
+        "[mcp.deepwiki]\ndeny = [\"search\"]\n",
+        saved_tool_rule("deepwiki.search", None, Effect::Deny),
+        saved_tool_rule("deepwiki.search", Some("*"), Effect::Deny),
+        "search",
+    );
+}
+
+/// A background task must not be named twice in the confirm line, once as a
+/// task and once as a run the reload interrupts.
+#[test]
+fn a_background_task_alone_is_not_also_a_running_turn() {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join(PERMISSIONS_TOML),
+        "[bash]\nallow = [\"git *\"]\n",
+    )
+    .unwrap();
+    let mut app = streaming_app();
+    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
+    app.chats[1].plugin = Some(Arc::from(MONITOR_PLUGIN));
+    app.status = Status::Idle;
+    assert!(!app.runs_turn());
+    assert_eq!(app.background_everywhere(), 1);
+
+    app.execute_command(cmd("/permissions"), 0);
+    for _ in 0..2 {
+        app.permissions_picker
+            .handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    app.permissions_picker.handle_key(kb::DELETE.to_key_event());
+
+    let alert = app.permissions_picker.alert_text().unwrap();
+    assert!(alert.contains("1 background task"), "{alert}");
+    assert!(!alert.contains("current run"), "the chat is idle: {alert}");
 }
 
 /// A paste lands in the field the keys reach, and in nothing under it.
@@ -9578,7 +9803,7 @@ fn builtin_runs_when_no_override() {
 
 #[test]
 fn plan_toggle_beats_override_when_open_and_after_dismiss() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     let probe = install_override(&mut app, kb::PLAN_TOGGLE.code, kb::PLAN_TOGGLE.modifiers);
     assert!(app.plan_form.is_visible());
 
@@ -9915,7 +10140,7 @@ fn the_keys_a_plugin_cannot_bind_are_the_keys_the_host_answers_itself() {
 
 #[test]
 fn reset_session_closes_plan_form() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
 
     app.reset_session();
@@ -10170,6 +10395,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": false,
             "supports_thinking": false,
             "supports_fast": false,
+            "context_window": 128_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 
@@ -10187,6 +10414,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": true,
             "supports_thinking": true,
             "supports_fast": true,
+            "context_window": 200_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 }
@@ -11237,7 +11466,7 @@ fn stopping_a_native_run_leaves_the_work_it_started_alone() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -11276,7 +11505,7 @@ fn double_esc_stops_a_native_run_after_the_turn_ended() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -11318,7 +11547,7 @@ fn a_double_esc_in_a_run_tab_does_not_cancel_the_parent() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -11615,6 +11844,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             },
             ContentBlock::Text { text: long },
         ],
@@ -11672,7 +11902,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     app.chats[MAIN_CHAT].auth_parked = true;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.permission_prompt.push(
         "id".into(),
@@ -11709,7 +11939,7 @@ fn attention_classifies_auth_and_ready_plan() {
 
     app.chats[MAIN_CHAT].auth_parked = false;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.status = Status::Streaming;
     assert_eq!(app.attention(), None);
@@ -11719,9 +11949,6 @@ fn attention_classifies_auth_and_ready_plan() {
     app.plan_form.hide();
     assert_eq!(app.attention(), None);
     app.plan_form.on_plan_ready();
-    app.state.plan = PlanState::Drafting(PathBuf::from("plan.md"));
-    assert_eq!(app.attention(), None);
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
     app.state.mode = Mode::Build;
     assert_eq!(app.attention(), None);
 }
@@ -11738,7 +11965,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
     ));
     app.status = Status::Idle;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.active_chat, 1);
@@ -13293,6 +13520,7 @@ const SUBAGENT_PROMPT: &str = "find the auth middleware";
 const MOVED_OPTS: RequestOptions = RequestOptions {
     thinking: ThinkingConfig::Effort(Effort::High),
     fast: true,
+    display: ThinkingDisplay::Summarized,
 };
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
@@ -13845,7 +14073,7 @@ fn native_run_creates_tab_keyed_by_handle() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -13868,7 +14096,7 @@ fn native_run_creates_tab_keyed_by_handle() {
     assert_eq!(app.chats.len(), 3);
     assert_ne!(app.chat_index["toolu_legacy"], idx);
 
-    app.update(native(AgentEvent::RunFinished {
+    app.update(native(AgentEvent::NativeRunFinished {
         handle: HANDLE.into(),
         reason: "completed".into(),
         detail: None,
@@ -13889,7 +14117,7 @@ fn a_native_run_that_outlives_its_turn_keeps_one_chat() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -13922,7 +14150,7 @@ fn native_run_is_stored_with_its_state() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -13943,7 +14171,7 @@ fn native_run_is_stored_with_its_state() {
         ),
         (HANDLE, Some("ag-parent"), 2, true, "running")
     );
-    app.update(native(AgentEvent::RunFinished {
+    app.update(native(AgentEvent::NativeRunFinished {
         handle: HANDLE.into(),
         reason: "completed".into(),
         detail: None,
@@ -13959,7 +14187,7 @@ fn esc_leaves_native_run_tab_running() {
     let native = |event| {
         subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
     };
-    app.update(native(AgentEvent::RunStarted {
+    app.update(native(AgentEvent::NativeRunStarted {
         handle: HANDLE.into(),
         name: "reader".into(),
         kind: "agent".into(),
@@ -14067,7 +14295,7 @@ mod run_prompts {
         app.update(event_of(
             HANDLE_A,
             "auditor",
-            AgentEvent::RunStarted {
+            AgentEvent::NativeRunStarted {
                 handle: HANDLE_A.into(),
                 name: "auditor".into(),
                 kind: "agent".into(),
@@ -14081,7 +14309,7 @@ mod run_prompts {
         app.update(event_of(
             HANDLE_A,
             "auditor",
-            AgentEvent::RunFinished {
+            AgentEvent::NativeRunFinished {
                 handle: HANDLE_A.into(),
                 reason: "killed".into(),
                 detail: None,
@@ -14135,7 +14363,7 @@ fn start_run(app: &mut App, handle: &str, name: &str, parent: Option<&str>, one_
         app,
         handle,
         name,
-        AgentEvent::RunStarted {
+        AgentEvent::NativeRunStarted {
             handle: handle.into(),
             name: name.into(),
             kind: "agent".into(),
@@ -14151,7 +14379,7 @@ fn finish_run(app: &mut App, handle: &str, name: &str, reason: &str) {
         app,
         handle,
         name,
-        AgentEvent::RunFinished {
+        AgentEvent::NativeRunFinished {
             handle: handle.into(),
             reason: reason.into(),
             detail: None,
@@ -14161,7 +14389,7 @@ fn finish_run(app: &mut App, handle: &str, name: &str, reason: &str) {
 
 fn start_shell(app: &mut App, handle: &str) {
     app.update(agent_msg_with_run_id(
-        AgentEvent::RunStarted {
+        AgentEvent::NativeRunStarted {
             handle: handle.into(),
             name: "build".into(),
             kind: "shell".into(),
@@ -14182,7 +14410,7 @@ fn status_segment_hidden_at_zero() {
     assert!(rendered(&mut app).contains("[runs 2 running]"));
     finish_run(&mut app, RUN_A, "reader", "completed");
     app.update(agent_msg_with_run_id(
-        AgentEvent::RunFinished {
+        AgentEvent::NativeRunFinished {
             handle: "sh-cccccc".into(),
             reason: "completed".into(),
             detail: None,
@@ -14283,6 +14511,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::LoginPicker => open_login_provider_list(app),
         KeyboardOwner::RunsPicker => open_runs_picker(app),
         KeyboardOwner::McpPicker => open_mcp(app),
+        KeyboardOwner::Permissions => open_permissions(app),
         KeyboardOwner::Chat => {}
     }
 }
@@ -14306,6 +14535,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::LoginPicker ; "login_picker")]
 #[test_case(KeyboardOwner::RunsPicker ; "runs_picker")]
 #[test_case(KeyboardOwner::McpPicker ; "mcp_picker")]
+#[test_case(KeyboardOwner::Permissions ; "permissions")]
 #[test_case(KeyboardOwner::Chat ; "chat")]
 fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     let mut app = test_app();
@@ -14416,7 +14646,7 @@ fn typing_into_a_finished_run_tab_revives_it() {
         &mut app,
         RUN_A,
         "reader",
-        AgentEvent::RunStateChanged {
+        AgentEvent::NativeRunStateChanged {
             handle: RUN_A.into(),
             state: "running".into(),
         },
@@ -14462,7 +14692,7 @@ fn a_revived_run_answers_prompts_on_its_new_route() {
     let (new_tx, mut new_rx) = unbounded_channel();
     start_run(&mut app, RUN_A, "reader", None, false);
     app.update(Msg::Agent(Box::new(Envelope {
-        event: AgentEvent::RunStateChanged {
+        event: AgentEvent::NativeRunStateChanged {
             handle: RUN_A.into(),
             state: "running".into(),
         },
@@ -14471,7 +14701,7 @@ fn a_revived_run_answers_prompts_on_its_new_route() {
     })));
     finish_run(&mut app, RUN_A, "reader", "completed");
     app.update(Msg::Agent(Box::new(Envelope {
-        event: AgentEvent::RunStateChanged {
+        event: AgentEvent::NativeRunStateChanged {
             handle: RUN_A.into(),
             state: "running".into(),
         },
@@ -14512,7 +14742,7 @@ fn restored_native_tab_is_read_only_until_a_message_revives_it() {
     let idx = app.chat_index[RUN_A];
     assert!(app.chats[idx].is_finished());
     assert_eq!(app.chats[idx].run.as_ref().unwrap().state, "completed");
-    assert_eq!(app.runs.state_of(RUN_A), Some("completed"));
+    assert_eq!(app.native_runs.state_of(RUN_A), Some("completed"));
     assert!(!rendered(&mut app).contains("runs "));
     app.set_active_chat(idx);
     let actions = type_and_submit(&mut app, "welcome back");

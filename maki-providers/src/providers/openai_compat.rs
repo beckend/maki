@@ -688,6 +688,7 @@ impl StreamedText {
                 thinking: self.reasoning,
                 signature: None,
                 reasoning_id: self.reasoning_id,
+                progress_update: false,
             });
         }
         if !self.text.is_empty() {
@@ -875,6 +876,7 @@ mod tests {
 
     use crate::headers::parse_headers;
     use crate::model::{FactSources, Model, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::{Canned, serve, sse_body};
 
     const TEST_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1096,8 +1098,9 @@ data: [DONE]\n\n";
             match e {
                 ProviderEvent::ThinkingDelta { text } => thinking.push(text),
                 ProviderEvent::TextDelta { text } => text_deltas.push(text),
-                ProviderEvent::ToolUseStart { .. } => {}
-                ProviderEvent::PromptProgress { .. } => {}
+                ProviderEvent::ProgressUpdate { .. }
+                | ProviderEvent::ToolUseStart { .. }
+                | ProviderEvent::PromptProgress { .. } => {}
             }
         }
         assert_eq!(thinking, vec!["Let me think", "..."]);
@@ -1538,6 +1541,7 @@ data: [DONE]\n\n";
                     thinking: "Let me think...".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "Hello".into(),
@@ -1560,6 +1564,7 @@ data: [DONE]\n\n";
                 thinking: "Just thinking...".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             }],
             ..Default::default()
         }];
@@ -1773,6 +1778,22 @@ data: [DONE]\n\n";
             Some(0.8),
         );
         assert_eq!(body.get("top_p") == Some(&json!(0.8)), sent);
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = test_provider().build_body(
+            &test_model(ModelFamily::Generic),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]

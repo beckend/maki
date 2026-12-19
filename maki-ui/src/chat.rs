@@ -2,7 +2,6 @@
 //! highlighted, missing outputs fall back to plain text from `ToolResult`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,7 +17,7 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
-use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
+use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
@@ -217,7 +216,7 @@ impl Chat {
         self.messages_panel.set_restore_channel(event_tx);
     }
 
-    pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
+    pub fn handle_event(&mut self, event: AgentEvent) -> ChatEventResult {
         match event {
             AgentEvent::ThinkingDelta { text } => {
                 self.messages_panel.clear_prompt_progress();
@@ -227,6 +226,7 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.text_delta(&text);
             }
+            AgentEvent::ProgressUpdate { text } => self.messages_panel.progress_update(text),
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
             AgentEvent::ToolStart(e) => {
                 if !self.running_calls.iter().any(|call| call.id == e.id) {
@@ -241,19 +241,8 @@ impl Chat {
                 self.messages_panel.tool_output(&id, &content)
             }
             AgentEvent::ToolDone(e) => {
-                let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
-                let is_full_write = &*e.tool == WRITE_TOOL_NAME;
                 self.running_calls.retain(|call| call.id != e.id);
                 self.messages_panel.tool_done(*e);
-                if let Some(pp) = plan_write {
-                    let content = if is_full_write {
-                        std::fs::read_to_string(pp).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    self.messages_panel
-                        .push(DisplayMessage::plan(content, pp.display().to_string()));
-                }
             }
             AgentEvent::TurnComplete(turn) => {
                 for block in turn.message.content {
@@ -284,13 +273,15 @@ impl Chat {
                 context_size_before,
                 context_size_after,
                 duration_ms,
+                plugin,
                 ..
             } => {
                 self.messages_panel.flush();
+                let source = plugin.map(|name| format!(" ({name})")).unwrap_or_default();
                 self.messages_panel.push(DisplayMessage::new(
                     DisplayRole::Notice,
                     format!(
-                        "Compacted in {:.1}s · context {} → {} tokens",
+                        "Compacted in {:.1}s{source} · context {} → {} tokens",
                         Duration::from_millis(duration_ms).as_secs_f64(),
                         format_tokens(context_size_before),
                         format_tokens(context_size_after),
@@ -302,7 +293,7 @@ impl Chat {
             | AgentEvent::PermissionRequest { .. }
             | AgentEvent::AuthRequired
             | AgentEvent::Retry { .. } => {}
-            AgentEvent::QueueDrained => {}
+            AgentEvent::QueueDrained | AgentEvent::RunStarted { .. } => {}
             AgentEvent::ToolMovable { id, movable } => {
                 self.messages_panel.set_tool_movable(&id, movable);
             }
@@ -377,10 +368,10 @@ impl Chat {
             }
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::StreamClosed
-            | AgentEvent::RunStarted { .. }
-            | AgentEvent::RunStateChanged { .. }
-            | AgentEvent::RunFinished { .. }
-            | AgentEvent::RunNotice { .. }
+            | AgentEvent::NativeRunStarted { .. }
+            | AgentEvent::NativeRunStateChanged { .. }
+            | AgentEvent::NativeRunFinished { .. }
+            | AgentEvent::NativeRunNotice { .. }
             | AgentEvent::PermissionWithdrawn { .. } => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
@@ -795,6 +786,11 @@ impl Chat {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages_panel.tool_turn_usage(tool_id)
     }
+
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages_panel.tool_annotation(tool_id)
+    }
 }
 
 pub fn history_to_display(
@@ -853,9 +849,17 @@ pub fn history_to_display(
                                 vec![source.clone()],
                             ));
                         }
-                        ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            display
-                                .push(DisplayMessage::new(DisplayRole::Thinking, thinking.clone()));
+                        ContentBlock::Thinking {
+                            thinking,
+                            progress_update,
+                            ..
+                        } if !thinking.is_empty() => {
+                            let role = if *progress_update {
+                                DisplayRole::Assistant
+                            } else {
+                                DisplayRole::Thinking
+                            };
+                            display.push(DisplayMessage::new(role, thinking.clone()));
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -1067,6 +1071,9 @@ mod tests {
     const COMPACTION_ERROR: &str = "compaction failed";
     const COMPACTED_ZERO: &str = "Compacted in 0.0s · context 0 → 0 tokens";
     const COMPACTED_CONTEXT: &str = "Compacted in 12.4s · context 148.0k → 23.0k tokens";
+    const COMPACTION_PLUGIN: &str = "compaction";
+    const COMPACTED_BY_PLUGIN: &str =
+        "Compacted in 12.4s (compaction) · context 148.0k → 23.0k tokens";
 
     fn image() -> ImageSource {
         ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
@@ -1132,25 +1139,23 @@ mod tests {
     fn turn_complete_delivers_images_without_replaying_text(text: &str) {
         let mut chat = chat();
         text_delta(&mut chat, text);
-        chat.handle_event(
-            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-                message: Message {
-                    role: Role::Assistant,
-                    content: vec![
-                        ContentBlock::Text { text: text.into() },
-                        ContentBlock::Image { source: image() },
-                    ],
-                    ..Default::default()
-                },
-                usage: Default::default(),
-                model: String::new(),
-                cost: None,
-                subsidised_list_cost: None,
-                context_size: None,
-                context_window: 0,
-            })),
-            None,
-        );
+        chat.handle_event(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text { text: text.into() },
+                    ContentBlock::Image { source: image() },
+                ],
+                ..Default::default()
+            },
+            usage: Default::default(),
+            model: String::new(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+        })));
         let image_index = usize::from(!text.is_empty());
         assert_eq!(chat.message_count(), image_index + 1);
         if !text.is_empty() {
@@ -1197,13 +1202,6 @@ mod tests {
             written_path,
             backgrounded: false,
         }))
-    }
-
-    fn write_output(path: &str) -> (ToolOutput, Option<String>) {
-        (
-            ToolOutput::Plain(format!("wrote 42 bytes to {path}").into()),
-            Some(path.to_owned()),
-        )
     }
 
     fn edit_output(path: &str) -> ToolOutput {
@@ -1253,19 +1251,16 @@ mod tests {
     }
 
     fn text_delta(chat: &mut Chat, text: &str) {
-        chat.handle_event(AgentEvent::TextDelta { text: text.into() }, None);
+        chat.handle_event(AgentEvent::TextDelta { text: text.into() });
     }
 
     #[test]
     fn tool_lifecycle() {
         let mut chat = chat();
-        chat.handle_event(tool_start("t1", "bash"), None);
+        chat.handle_event(tool_start("t1", "bash"));
         assert_eq!(chat.in_progress_count(), 1);
 
-        chat.handle_event(
-            tool_done("t1", "bash", ToolOutput::Plain("ok".into())),
-            None,
-        );
+        chat.handle_event(tool_done("t1", "bash", ToolOutput::Plain("ok".into())));
         assert_eq!(chat.in_progress_count(), 0);
     }
 
@@ -1276,72 +1271,18 @@ mod tests {
     fn a_call_a_plugin_allowed_is_marked_on_its_row_once() {
         const PLUGIN: &str = "automode";
         let mut chat = chat();
-        chat.handle_event(tool_start("t1", "code_execution"), None);
+        chat.handle_event(tool_start("t1", "code_execution"));
         for _ in 0..2 {
-            chat.handle_event(
-                AgentEvent::AllowedByPlugin {
-                    id: "t1".into(),
-                    plugin: PLUGIN.into(),
-                },
-                None,
-            );
+            chat.handle_event(AgentEvent::AllowedByPlugin {
+                id: "t1".into(),
+                plugin: PLUGIN.into(),
+            });
         }
         let row = chat.message_at(0).expect("the tool row");
         assert_eq!(
             row.annotation.as_deref(),
             Some(format!("{ALLOWED_BY} {PLUGIN}").as_str())
         );
-    }
-
-    #[test]
-    fn plan_write_renders_file_content() {
-        let mut chat = chat();
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
-
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path.as_path()));
-        let (output, wp) = write_output(plan_str);
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path.as_path()),
-        );
-
-        assert!(chat.last_message_is_plan());
-        let last = chat.last_message_text();
-        assert!(last.contains("# My Plan"));
-    }
-
-    #[test]
-    fn plan_write_ignores_different_path() {
-        let mut chat = chat();
-        let plan_path = Path::new("/plans/123.md");
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path));
-        let (output, wp) = write_output("src/main.rs");
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path),
-        );
-        assert!(!chat.last_message_is_plan());
-    }
-
-    #[test]
-    fn plan_edit_shows_path_only() {
-        let mut chat = chat();
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
-
-        chat.handle_event(tool_start("e1", "edit"), Some(plan_path.as_path()));
-        chat.handle_event(
-            tool_done("e1", "edit", edit_output(plan_str)),
-            Some(plan_path.as_path()),
-        );
-
-        assert!(chat.last_message_is_plan());
-        assert!(chat.last_message_text().is_empty());
     }
 
     #[test]
@@ -1600,8 +1541,9 @@ mod tests {
         assert!(display[0].text.contains("fn main"));
     }
 
-    #[test]
-    fn history_to_display_thinking_blocks() {
+    #[test_case(false, DisplayRole::Thinking ; "reasoning")]
+    #[test_case(true, DisplayRole::Assistant ; "progress_update")]
+    fn history_to_display_thinking_blocks(progress_update: bool, role: DisplayRole) {
         let msgs = vec![Message {
             role: Role::Assistant,
             content: vec![
@@ -1609,6 +1551,7 @@ mod tests {
                     thinking: "reasoning".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update,
                 },
                 ContentBlock::Text {
                     text: "answer".into(),
@@ -1619,7 +1562,7 @@ mod tests {
         }];
         let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default());
         assert_eq!(display.len(), 2);
-        assert_eq!(display[0].role, DisplayRole::Thinking);
+        assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
         assert_eq!(display[1].role, DisplayRole::Assistant);
     }
@@ -1718,23 +1661,17 @@ mod tests {
     fn compaction_started_flushes_prior_stream_once(automatic: bool) {
         let mut chat = chat();
         text_delta(&mut chat, REPLY_TEXT);
-        chat.handle_event(
-            AgentEvent::ThinkingDelta {
-                text: COMPACTION_THINKING.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::ThinkingDelta {
+            text: COMPACTION_THINKING.into(),
+        });
         if automatic {
-            chat.handle_event(
-                AgentEvent::AutoCompacting {
-                    context_size: 0,
-                    context_window: 0,
-                },
-                None,
-            );
+            chat.handle_event(AgentEvent::AutoCompacting {
+                context_size: 0,
+                context_window: 0,
+            });
         }
 
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
 
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
@@ -1748,36 +1685,33 @@ mod tests {
         );
     }
 
-    #[test_case(0, 0, 0, COMPACTED_ZERO ; "zero")]
-    #[test_case(12_400, 148_000, 23_000, COMPACTED_CONTEXT ; "typical_context")]
+    #[test_case(0, 0, 0, None, COMPACTED_ZERO ; "zero")]
+    #[test_case(12_400, 148_000, 23_000, None, COMPACTED_CONTEXT ; "typical_context")]
+    #[test_case(12_400, 148_000, 23_000, Some(COMPACTION_PLUGIN), COMPACTED_BY_PLUGIN ; "names_the_plugin")]
     fn compaction_done_flushes_streaming_buffers(
         duration_ms: u64,
         context_size_before: u32,
         context_size_after: u32,
+        plugin: Option<&str>,
         expected: &str,
     ) {
         let mut chat = chat();
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
         text_delta(&mut chat, COMPACTION_SUMMARY);
-        chat.handle_event(
-            AgentEvent::ThinkingDelta {
-                text: COMPACTION_THINKING.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::ThinkingDelta {
+            text: COMPACTION_THINKING.into(),
+        });
         assert!(!chat.streaming_text_is_empty());
         assert!(!chat.streaming_thinking_is_empty());
 
-        chat.handle_event(
-            AgentEvent::CompactionDone {
-                context_size_before,
-                context_size_after,
-                context_window: 0,
-                summary: COMPACTION_SUMMARY.into(),
-                duration_ms,
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::CompactionDone {
+            context_size_before,
+            context_size_after,
+            context_window: 0,
+            summary: COMPACTION_SUMMARY.into(),
+            duration_ms,
+            plugin: plugin.map(str::to_owned),
+        });
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
         assert_eq!(
@@ -1801,10 +1735,10 @@ mod tests {
     #[test_case(AgentEvent::Done { usage: Default::default(), cost: None, list_cost: None, context_size: 0, context_window: 0, num_turns: 0, reason: DoneReason::Cancelled } ; "cancelled")]
     fn interrupted_compaction_has_no_success_notice(ending: AgentEvent) {
         let mut chat = chat();
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
         text_delta(&mut chat, COMPACTION_SUMMARY);
 
-        chat.handle_event(ending, None);
+        chat.handle_event(ending);
 
         assert!(chat.streaming_text_is_empty());
         assert_eq!(
@@ -1963,13 +1897,10 @@ mod tests {
     #[test_case(SteerKind::CompactContinued, COMPACT_CONTINUED_PREFIX ; "compact_continued")]
     fn steered_shows_one_prefixed_assistant_message(kind: SteerKind, prefix: &str) {
         let mut chat = chat();
-        chat.handle_event(
-            AgentEvent::Steered {
-                kind,
-                text: STEER_TEXT.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::Steered {
+            kind,
+            text: STEER_TEXT.into(),
+        });
         assert_eq!(chat.message_count(), 1);
         let text = chat.last_message_text();
         assert!(

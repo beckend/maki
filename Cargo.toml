@@ -36,7 +36,6 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-open = { workspace = true }
 unicode-width = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -44,6 +43,7 @@ libc = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 test-case = { workspace = true }
 
 [workspace]
@@ -67,14 +67,46 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "1.0.21-fork"
+version = "1.0.22-fork"
 edition = "2024"
 authors = ["Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/tontinton/maki"
 rust-version = "1.99"
 
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+
 [workspace.lints.clippy]
+case_sensitive_file_extension_comparisons = "warn"
+checked_conversions = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+debug_assert_with_mut_call = "warn"
+empty_drop = "warn"
+enum_glob_use = "warn"
+explicit_into_iter_loop = "warn"
+fallible_impl_from = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+ignore_without_reason = "warn"
+iter_filter_is_ok = "warn"
+iter_filter_is_some = "warn"
+large_stack_arrays = "warn"
+manual_instant_elapsed = "warn"
+mem_forget = "warn"
+mutex_integer = "warn"
+non_std_lazy_statics = "warn"
+option_as_ref_cloned = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+redundant_else = "warn"
+same_functions_in_if_condition = "warn"
+should_panic_without_expect = "warn"
+todo = "warn"
+unnecessary_join = "warn"
+unnecessary_self_imports = "warn"
+wildcard_imports = "warn"
 
 [workspace.dependencies]
 maki-agent = { path = "maki-agent" }
@@ -110,9 +142,10 @@ url = "2"
 getrandom = "0.4"
 fastrand = "2"
 test-case = "3"
+insta = { version = "1", features = ["json"] }
 ignore = "0.4"
 strum = { version = "0.28", features = ["derive"] }
-htmd = "0.6"
+htmd = "0.7"
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 globset = "0.4"
@@ -124,8 +157,8 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 similar = { version = "3", features = ["inline", "unicode"] }
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
-jsonschema = { version = "0.60", default-features = false }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+jsonschema = { version = "0.64", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -164,53 +197,39 @@ rustls-platform-verifier = { version = "0.7", default-features = false }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
-open = "5"
+webbrowser = "1.2"
 criterion = { version = "0.8", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
-tree-sitter = "0.27"
+tree-sitter = { version = "0.27", features = ["wasm"] }
+tree-sitter-language = "0.1"
+wasmtime = { version = "48.0.12", default-features = false, features = ["cache", "parallel-compilation", "gc"] }
+wasmparser = { version = "0.254.2", default-features = false }
+zstd = { version = "0.13", default-features = false }
 include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-clojure-orchard = "0.2"
+tree-sitter-c-sharp = "0.24"
 tree-sitter-cpp = "0.23"
-tree-sitter-elixir = "0.3"
-tree-sitter-gleam = "1"
 tree-sitter-go = "0.25"
-tree-sitter-html = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-javascript = "0.25"
-tree-sitter-kotlin-ng = "1"
 tree-sitter-lua = "0.5"
 tree-sitter-md = "0.5"
-tree-sitter-nix = "0.3"
 tree-sitter-php = "0.25"
 tree-sitter-python = "0.25"
-tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.24"
-tree-sitter-scala = "0.26"
-tree-sitter-sequel = "0.3"
-tree-sitter-starlark = "1"
-tree-sitter-swift = "0.7"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
-tree-sitter-vlang = "0.1"
-tree-sitter-zig = "1"
-tree-sitter-dart = "0.3"
 tree-sitter-yaml = "0.7"
-tree-sitter-containerfile = "0.9"
-tree-sitter-css = "0.25"
-tree-sitter-hcl = "1"
 tree-sitter-json = "0.24"
-tree-sitter-make = "1"
 monty = "1"
 monty-types = "1"
-notify = { version = "9.0.0-rc.8", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 notify-rust = "4"
 serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"
@@ -229,8 +248,36 @@ debug = true
 [profile.dev.package."*"]
 debug = false
 
+# Grammar tests compile Wasm cold per test process.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+
+[profile.dev.package.wasmparser]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
-# and C++ we build from source: aws-lc, Luau and 30 tree-sitter
+# and C++ we build from source: aws-lc, Luau and 16 tree-sitter
 # grammars. Those static archives held the bulk of the bytes.
 [profile.dev.build-override]
 debug = false

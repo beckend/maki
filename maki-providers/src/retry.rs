@@ -86,7 +86,7 @@ impl Budget {
     fn limit(self, policy: &RetryPolicy) -> Option<u32> {
         match self {
             Self::Transient => Some(policy.max_transient_retries),
-            Self::Overloaded | Self::HintedRateLimit => None,
+            Self::Overloaded | Self::HintedRateLimit => (!policy.patient).then_some(0),
             Self::RateLimit | Self::Connect => Some(policy.max_retries),
             Self::Timeout => Some(policy.max_timeout_retries),
         }
@@ -108,6 +108,24 @@ pub struct RetryPolicy {
     /// Budget for a server error (5xx) and for a connection that broke after
     /// it was made.
     pub max_transient_retries: u32,
+    /// Waits out a 5xx, or a 429 that named its wait, for as long as it
+    /// takes. Without it neither is retried at all.
+    pub patient: bool,
+}
+
+impl RetryPolicy {
+    /// Retries nothing that waits, for a request with a cheaper way out than
+    /// waiting, as a compaction fork has its summary. A key rotation costs no
+    /// time, so it still happens.
+    pub fn without_waits(self) -> Self {
+        Self {
+            max_retries: 0,
+            max_timeout_retries: 0,
+            max_transient_retries: 0,
+            patient: false,
+            ..self
+        }
+    }
 }
 
 impl Default for RetryPolicy {
@@ -118,6 +136,7 @@ impl Default for RetryPolicy {
             max_retries: DEFAULT_MAX_RETRIES,
             max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
             max_transient_retries: DEFAULT_MAX_TRANSIENT_RETRIES,
+            patient: true,
         }
     }
 }
@@ -130,6 +149,7 @@ impl From<&ProviderConfig> for RetryPolicy {
             max_retries: config.max_retries,
             max_timeout_retries: config.max_timeout_retries,
             max_transient_retries: config.max_transient_retries,
+            patient: true,
         }
     }
 }
@@ -252,6 +272,7 @@ mod tests {
                 max_retries,
                 max_timeout_retries,
                 max_transient_retries,
+                patient: true,
             },
             ONE_KEY,
         )
@@ -362,6 +383,17 @@ mod tests {
         );
     }
 
+    #[test_case(RetryKind::Transient, None                         ; "a_5xx")]
+    #[test_case(RetryKind::RateLimit, Some(Duration::from_secs(5)) ; "a_hinted_rate_limit")]
+    #[test_case(RetryKind::RateLimit, None                         ; "an_unhinted_rate_limit")]
+    #[test_case(RetryKind::Timeout, None                           ; "a_timeout")]
+    #[test_case(RetryKind::Connect, None                           ; "a_refused_connection")]
+    fn a_policy_without_waits_retries_nothing(kind: RetryKind, hint: Option<Duration>) {
+        let mut state = RetryState::new(RetryPolicy::default().without_waits(), KEYS);
+        assert_eq!(state.next_delay(kind, hint), None);
+        assert!(state.book_rotation(), "a rotation costs no wait");
+    }
+
     /// Rotating is a different remedy than waiting, so a walked out pool has to
     /// leave the error every budget it started with.
     #[test]
@@ -374,6 +406,7 @@ mod tests {
                 max_retries: RETRIES,
                 max_timeout_retries: RETRIES,
                 max_transient_retries: RETRIES,
+                patient: true,
             },
             KEYS,
         );

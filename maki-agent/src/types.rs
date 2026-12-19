@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::fmt::Write;
 use std::ops::AddAssign;
-use std::path::Path;
+use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use maki_providers::{
 };
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use strum::Display;
+use strum::{Display, VariantArray};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 use tracing::warn;
@@ -40,6 +40,10 @@ pub struct GrepLine {
     pub line_nr: usize,
     pub text: String,
     pub is_match: bool,
+    /// `text` lost its end to the line limit and closes with a marker the
+    /// file does not have.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 impl GrepLine {
@@ -48,6 +52,7 @@ impl GrepLine {
             line_nr,
             text: text.into(),
             is_match: true,
+            cut: false,
         }
     }
 
@@ -56,6 +61,7 @@ impl GrepLine {
             line_nr,
             text: text.into(),
             is_match: false,
+            cut: false,
         }
     }
 }
@@ -158,6 +164,10 @@ pub struct TextOutput {
     /// [`ContentBlock::ToolResult`] for providers to expand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_tools: Vec<String>,
+    /// Pixels the call returned beside its text, in the order `text` marks
+    /// them. Each rides to the model as a [`ContentBlock::Image`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSource>,
 }
 
 impl From<String> for TextOutput {
@@ -167,6 +177,7 @@ impl From<String> for TextOutput {
             instructions: None,
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -191,6 +202,8 @@ impl<'de> Deserialize<'de> for TextOutput {
                 state: Option<serde_json::Value>,
                 #[serde(default)]
                 loaded_tools: Vec<String>,
+                #[serde(default)]
+                images: Vec<ImageSource>,
             },
         }
         match Raw::deserialize(deserializer)? {
@@ -200,11 +213,13 @@ impl<'de> Deserialize<'de> for TextOutput {
                 instructions,
                 state,
                 loaded_tools,
+                images,
             } => Ok(Self {
                 text,
                 instructions,
                 state,
                 loaded_tools,
+                images,
             }),
         }
     }
@@ -330,6 +345,14 @@ impl ToolOutput {
         }
     }
 
+    pub fn images(&self) -> &[ImageSource] {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => &t.images,
+            Self::Image { source, .. } => slice::from_ref(source),
+            _ => &[],
+        }
+    }
+
     pub fn owned_instructions(&self) -> Option<Vec<InstructionBlock>> {
         self.instructions()
             .filter(|b| !b.is_empty())
@@ -383,6 +406,14 @@ impl ToolOutput {
                 Some(&mut t.text)
             }
             _ => None,
+        }
+    }
+
+    /// A hook that denies an output only ever saw its text, so the pixels
+    /// beside it go too.
+    pub fn drop_images(&mut self) {
+        if let Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) = self {
+            t.images.clear();
         }
     }
 
@@ -570,11 +601,6 @@ impl ToolDoneEvent {
             .as_deref()
             .or_else(|| self.output.written_path())
     }
-
-    pub fn wrote_to(&self, plan_path: &Path) -> bool {
-        self.written_path()
-            .is_some_and(|wp| Path::new(wp) == plan_path)
-    }
 }
 
 pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
@@ -591,11 +617,9 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        if let ToolOutput::Image { source, .. } = r.output.as_ref() {
-            images.push(ContentBlock::Image {
-                source: source.clone(),
-            });
-        }
+        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
+            source: source.clone(),
+        }));
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
@@ -610,7 +634,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
 
 /// Why a run ended. The provider's `StopReason` describes one turn, this
 /// describes the whole run, including the endings only the agent knows about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, VariantArray)]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum DoneReason {
@@ -620,8 +644,8 @@ pub enum DoneReason {
     /// The session spent its `max_budget_usd`.
     MaxBudget,
     Cancelled,
-    /// A manual `/compact` ended the run, but no user turn ended with it, so
-    /// a goal loop should not treat this as a turn boundary.
+    /// A compaction run ended. No turn ends this way, so a goal loop never
+    /// sees it as a turn boundary.
     Compact,
     /// Nothing new reached the model: an `agent.user_message` layer dropped
     /// the message, or [`crate::Agent::resume`] found nothing to answer.
@@ -705,13 +729,57 @@ pub struct ToolPart {
     pub body: Option<Arc<SharedBuf>>,
 }
 
+/// A host input's number in its session, from 1. A cancel names the newest
+/// one it covers, so it reaches what was sent before it and nothing after.
+pub type InputId = u64;
+
+/// Why a run exists. The session knows it when the run starts, so hosts read
+/// it here instead of guessing from the events that follow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum RunOrigin {
+    /// Answers host input `input`.
+    Prompt { input: InputId, text: String },
+    /// A host `/compact`.
+    Compact { input: InputId },
+    /// Background work finished and woke the session.
+    Woken { text: String },
+    /// A plugin's `request_compact`. Answers no host input.
+    Requested,
+}
+
+impl RunOrigin {
+    /// The host input this run answers, `None` for one nobody sent.
+    pub fn input(&self) -> Option<InputId> {
+        match self {
+            Self::Prompt { input, .. } | Self::Compact { input } => Some(*input),
+            Self::Woken { .. } | Self::Requested => None,
+        }
+    }
+
+    /// Prompt or Woken: the runs `TurnStart`, `TurnEnd` and `TurnError`
+    /// describe. A compaction is never a turn, cancelled or not.
+    pub fn is_turn(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Woken { .. })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// The first event of every run, before anything can fail, so each run
+    /// opens with its origin and ends with exactly one `Done` or `Error`.
+    RunStarted {
+        origin: RunOrigin,
+    },
     TextDelta {
         text: String,
     },
     ThinkingDelta {
+        text: String,
+    },
+    /// A note the model wrote to the user between tool calls.
+    ProgressUpdate {
         text: String,
     },
     ToolPending {
@@ -772,6 +840,9 @@ pub enum AgentEvent {
         /// So a plugin can check the summary kept what matters.
         summary: String,
         duration_ms: u64,
+        /// The plugin whose `agent.compact` layer returned the result, `None` for maki's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
     },
     Retry {
         attempt: u32,
@@ -865,7 +936,7 @@ pub enum AgentEvent {
     },
     /// A native run exists. Stamped with [`SubagentInfo`] for an agent run
     /// (whose `parent_tool_use_id` is the handle), which is what opens its tab.
-    RunStarted {
+    NativeRunStarted {
         handle: String,
         name: String,
         kind: String,
@@ -875,19 +946,19 @@ pub enum AgentEvent {
         one_shot: bool,
     },
     /// An agent run moved to `idle` or back to `running`.
-    RunStateChanged {
+    NativeRunStateChanged {
         handle: String,
         state: String,
     },
     /// The run reached `Done`; `reason` is the `DoneReason` spelling.
-    RunFinished {
+    NativeRunFinished {
         handle: String,
         reason: String,
         detail: Option<String>,
     },
     /// A notice or a message reached `main`'s inbox. With `wake` the frontend
     /// may start a turn for it (`UnitHub::claim_main_wake` decides).
-    RunNotice {
+    NativeRunNotice {
         wake: bool,
     },
     /// End of a session's event stream. Emitted only by
@@ -1211,6 +1282,12 @@ pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
     pub model: String,
+    /// The provider slug that served the turn. `model` is a bare id with no
+    /// provider in it, so a provider reached only in earlier turns could not be
+    /// named without this. Additive (`Serialize`-only event); empty when a
+    /// fixture never set it.
+    #[serde(default)]
+    pub provider: Arc<str>,
     #[serde(skip)]
     pub cost: Option<f64>,
     /// What the same turn would have cost at the provider's published list
@@ -1494,6 +1571,52 @@ pub struct Envelope {
     pub run_id: u64,
 }
 
+impl Envelope {
+    /// The host input whose run this ends, on that run's `Done` or `Error`.
+    /// `origin` is what [`RunTracker::observe`] said of it.
+    pub fn answered_input(&self, origin: Option<&RunOrigin>) -> Option<InputId> {
+        let ends_run = matches!(
+            self.event,
+            AgentEvent::Done { .. } | AgentEvent::Error { .. }
+        );
+        if !ends_run || self.subagent.is_some() {
+            return None;
+        }
+        origin?.input()
+    }
+
+    /// Whether this is the chat's own turn speaking: not a subagent, and not
+    /// a finished subagent's transcript, which a moved task hands over
+    /// between turns.
+    pub fn is_chat_turn(&self) -> bool {
+        self.subagent.is_none() && !matches!(self.event, AgentEvent::SubagentHistory { .. })
+    }
+}
+
+/// Every run opens with [`AgentEvent::RunStarted`], so the newest one is all
+/// a host needs to know whose events it is reading.
+#[derive(Default)]
+pub struct RunTracker {
+    run: Option<(u64, RunOrigin)>,
+}
+
+impl RunTracker {
+    /// Feed every envelope, in order. Returns the origin of the run it
+    /// belongs to, or `None` for a run that never announced itself, like a
+    /// stale sender's.
+    pub fn observe(&mut self, envelope: &Envelope) -> Option<&RunOrigin> {
+        if let AgentEvent::RunStarted { origin } = &envelope.event
+            && envelope.subagent.is_none()
+        {
+            self.run = Some((envelope.run_id, origin.clone()));
+        }
+        self.run
+            .as_ref()
+            .filter(|(run_id, _)| *run_id == envelope.run_id)
+            .map(|(_, origin)| origin)
+    }
+}
+
 /// The only way to create a session event stream.
 ///
 /// Never key a loop off sender disconnect instead: Lua tool contexts retain
@@ -1571,6 +1694,7 @@ mod tests {
     use std::pin::pin;
 
     use futures::FutureExt;
+    use maki_providers::ImageMediaType;
     use test_case::test_case;
 
     #[test_case(ToolOutput::Plain("ok".into()),                      Some("1 line")      ; "plain_short_annotates")]
@@ -1586,19 +1710,31 @@ mod tests {
     }
 
     const FILTERABLE_TEXT: &str = "body";
+    const PIXELS: &str = "aGVsbG8=";
+
+    fn text_with_images(images: &[&str]) -> TextOutput {
+        TextOutput {
+            images: images
+                .iter()
+                .map(|data| ImageSource::new(ImageMediaType::Jpeg, Arc::from(*data)))
+                .collect(),
+            ..FILTERABLE_TEXT.into()
+        }
+    }
 
     fn text_with_state() -> TextOutput {
         TextOutput {
             text: FILTERABLE_TEXT.into(),
             instructions: None,
             state: Some(serde_json::json!({ "text": FILTERABLE_TEXT })),
-            loaded_tools: Vec::new(),
+            ..FILTERABLE_TEXT.into()
         }
     }
 
     #[test_case(ToolOutput::Plain(FILTERABLE_TEXT.into()),   Some(FILTERABLE_TEXT) ; "plain_without_state_lends_text")]
     #[test_case(ToolOutput::Plain(text_with_state()),        None                  ; "plain_with_state_withholds_text")]
     #[test_case(ToolOutput::Markdown(text_with_state()),     None                  ; "markdown_with_state_withholds_text")]
+    #[test_case(ToolOutput::Plain(text_with_images(&[PIXELS])), Some(FILTERABLE_TEXT) ; "plain_with_images_lends_text")]
     #[test_case(ToolOutput::ReadDir(FILTERABLE_TEXT.into()), Some(FILTERABLE_TEXT) ; "read_dir_without_state_lends_text")]
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: FILTERABLE_TEXT.into() }, None ; "diff_withholds_text")]
     fn filterable_text_needs_text_to_be_the_sole_representation(
@@ -1792,12 +1928,23 @@ mod tests {
             backgrounded: false,
         };
 
+        let mcp_images = ToolOutput::Plain(text_with_images(&["b25l", "dHdv"]));
+
         let msg = tool_results(vec![
             done("t1", image("aGVsbG8=")),
-            done("t2", ToolOutput::Plain("ok".into())),
+            done("t2", mcp_images),
             done("t3", image("aW1n")),
         ]);
-        assert_eq!(msg.content.len(), 5);
+        let pixels: Vec<&str> = msg
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(&*source.data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pixels, ["aGVsbG8=", "b25l", "dHdv", "aW1n"]);
+        assert_eq!(msg.content.len(), 7);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")
         );
@@ -1807,12 +1954,15 @@ mod tests {
         assert!(
             matches!(&msg.content[2], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t3")
         );
-        assert!(
-            matches!(&msg.content[3], ContentBlock::Image { source } if &*source.data == "aGVsbG8=")
-        );
-        assert!(
-            matches!(&msg.content[4], ContentBlock::Image { source } if &*source.data == "aW1n")
-        );
+    }
+
+    #[test]
+    fn text_output_images_survive_a_session_save() {
+        let output = ToolOutput::Plain(text_with_images(&[PIXELS]));
+        let saved = serde_json::to_string(&output).unwrap();
+        let loaded: ToolOutput = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.as_text(), FILTERABLE_TEXT);
+        assert_eq!(&*loaded.images()[0].data, PIXELS);
     }
 
     #[test_case(
@@ -1861,28 +2011,6 @@ mod tests {
         assert!(text.contains("1: fn main()"));
         assert!(text.contains("Instructions from: AGENTS.md"));
         assert!(text.contains("do stuff"));
-    }
-
-    #[test]
-    fn wrote_to_checks_path_and_error_flag() {
-        let ok_event = ToolDoneEvent {
-            call: None,
-            id: "id".into(),
-            tool: Arc::from("write"),
-            output: Arc::new(ToolOutput::Plain("wrote 10 bytes".into())),
-            is_error: false,
-            annotation: None,
-            written_path: Some("/plans/slug.md".into()),
-            backgrounded: false,
-        };
-        assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
-
-        let err_event = ToolDoneEvent {
-            call: None,
-            is_error: true,
-            ..ok_event
-        };
-        assert!(!err_event.wrote_to(Path::new("/plans/slug.md")));
     }
 
     #[test]
@@ -2048,6 +2176,7 @@ mod tests {
             instructions: Some(blocks),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let json = serde_json::to_string(&output).unwrap();
         let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
@@ -2108,6 +2237,7 @@ mod tests {
             }]),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let text = output.as_text();
         assert!(text.contains("fn main()"), "{INCLUDES_MSG}");

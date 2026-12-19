@@ -209,6 +209,7 @@ impl AgentLaunch {
             thinking: requested_thinking
                 .map_or(ctx.opts.thinking, |t| t.clamp_to(ctx.opts.thinking)),
             fast: ctx.opts.fast,
+            display: ctx.opts.display,
         }
         .clamped(&model);
 

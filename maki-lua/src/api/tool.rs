@@ -790,6 +790,11 @@ fn register_prompt(
 /// "full" when code such as `code_execution` made the call. Apply output limits
 /// only in compact mode.
 ///
+/// `ctx:context_usage()` returns `{ size, window }` for the agent that made
+/// the call: the tokens in its context and its context window, as they were
+/// when the call started. A subagent gets its own numbers. Outside a handler,
+/// as in `start` and restore, it returns `(nil, err)`.
+///
 /// @param spec table Tool specification:
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
 ///   description     (string)   Required. Non-empty description shown to the model.

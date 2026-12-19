@@ -44,7 +44,6 @@ tokio-util = { workspace = true }
 futures = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
-open = { workspace = true }
 sha2 = { workspace = true }
 serde-saphyr = { workspace = true, features = ["deserialize"] }
 url = { workspace = true }
@@ -53,6 +52,7 @@ url = { workspace = true }
 [dev-dependencies]
 test-case = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

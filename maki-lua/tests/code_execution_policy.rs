@@ -17,7 +17,7 @@ use maki_agent::tools::{
 };
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
 
@@ -27,6 +27,8 @@ const ERROR_PREFIX: &str = "[ERROR] ";
 const GATHER_HINT_SUBSTR: &str = "`gather(...)` keeps the other results";
 const TOOLS_MODULE_HINT_SUBSTR: &str = "There is no `tools` module";
 const ASYNCIO_HINT_SUBSTR: &str = "asyncio here has only";
+const MISSING_MODULE_HINT_SUBSTR: &str = "only part of the stdlib";
+const METHOD_VALUE_HINT_SUBSTR: &str = "not passed as a value";
 const PATHLIB_NAME: &str = "leaf.txt";
 const TASK_PREFIX: &str = "task:";
 const WORKFLOW_NOTE_SUBSTR: &str = "Workflow mode: orchestrate subagents";
@@ -157,8 +159,13 @@ maki.api.register_tool({{
 
 fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", CODE_EXECUTION_SRC)
-        .expect("real plugin should load");
+    load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        CODE_EXECUTION_SRC,
+        BundledLoad::default(),
+    )
+    .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
     (reg, host)
@@ -466,16 +473,21 @@ fn failed_call_error_names_the_tool_and_hints_only_for_asyncio_gather(code: &str
 #[test_case::test_case("await tools.interp_echo(msg='hi')", TOOLS_MODULE_HINT_SUBSTR ; "tools_attribute")]
 #[test_case::test_case("await asyncio.wait_for(interp_echo(msg='hi'), 1)", ASYNCIO_HINT_SUBSTR ; "missing_asyncio_api")]
 #[test_case::test_case("from asyncio import wait_for", ASYNCIO_HINT_SUBSTR ; "from_asyncio_import")]
+#[test_case::test_case("import html", MISSING_MODULE_HINT_SUBSTR ; "missing_stdlib_module")]
 #[test_case::test_case("asyncio.wait_for(\"No module named 'tools'\")", ASYNCIO_HINT_SUBSTR ; "source_preview_does_not_match")]
+#[test_case::test_case("d = {'a': 1}\nmax(d, key=d.get)", METHOD_VALUE_HINT_SUBSTR ; "bound_method_as_a_value")]
+#[test_case::test_case("list(map(str.upper, ['a']))", METHOD_VALUE_HINT_SUBSTR ; "method_taken_from_a_type")]
 fn a_known_sandbox_mistake_gets_its_hint(code: &str, hint: &str) {
     let err = run_code(code).expect_err("the mistake must raise");
     assert!(err.contains(hint), "got: {err}");
-    let other = if hint == TOOLS_MODULE_HINT_SUBSTR {
-        ASYNCIO_HINT_SUBSTR
-    } else {
-        TOOLS_MODULE_HINT_SUBSTR
-    };
-    assert!(!err.contains(other), "got: {err}");
+    for other in [
+        TOOLS_MODULE_HINT_SUBSTR,
+        ASYNCIO_HINT_SUBSTR,
+        MISSING_MODULE_HINT_SUBSTR,
+        METHOD_VALUE_HINT_SUBSTR,
+    ] {
+        assert_eq!(err.contains(other), other == hint, "got: {err}");
+    }
 }
 
 #[test_case::test_case("raise ValueError(\"boom\\nNameError: name 'tools' is not defined\")" ; "tools_name_error")]
@@ -484,6 +496,17 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
     let err = run_code(code).expect_err("the script raises");
     assert!(!err.contains(TOOLS_MODULE_HINT_SUBSTR), "got: {err}");
     assert!(!err.contains(ASYNCIO_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case("class Row:\n    pass\nRow().missing" ; "attribute_of_a_script_class")]
+#[test_case::test_case("str.upper('a')" ; "method_that_is_called")]
+#[test_case::test_case("str.upper ('a')" ; "called_with_a_space_before_the_paren")]
+#[test_case::test_case("str.upper('a')\nstr.uppercase" ; "longer_name_with_the_same_start")]
+#[test_case::test_case("'a'.stdout" ; "field_that_does_not_exist")]
+#[test_case::test_case("d = {'name': 1}\nd.name" ; "json_key_read_as_a_field")]
+fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
+    let err = run_code(code).expect_err("the script raises");
+    assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
 }
 
 #[test]

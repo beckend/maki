@@ -19,7 +19,9 @@ const MAX_RETAINED: u32 = 16;
 
 fn hub_in(dir: &std::path::Path) -> (Arc<UnitHub>, Arc<RunJournal>) {
     let (tx, rx) = unbounded_channel::<Envelope>();
-    std::mem::forget(rx);
+    // The receiver is never read, and it is never dropped: the channel stays
+    // open, so a send to it never fails.
+    let _rx = std::mem::ManuallyDrop::new(rx);
     let hub = UnitHub::with_shell_options(
         UnitLimits {
             max_shells: MAX_SHELLS,

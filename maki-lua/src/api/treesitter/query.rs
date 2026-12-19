@@ -1,15 +1,20 @@
 use std::collections::HashMap;
+use std::convert::identity;
 use std::sync::Arc;
 
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{Lua, MultiValue, Value as LuaValue};
+use mlua::{Lua, LuaString, MultiValue, Value as LuaValue, ffi};
 use regex::{Error as RegexError, Regex};
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
+use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
+use crate::grammar::{WORKER_LOST_ERR, spawn_grammar_thread};
 use crate::language::Language;
 
 use super::node::LuaNode;
+
+const OPT_MAX_START_DEPTH: &str = "max_start_depth";
 
 const KNOWN_PREDICATES: &[&str] = &[
     "eq?",
@@ -23,7 +28,7 @@ const KNOWN_PREDICATES: &[&str] = &[
 #[allow(non_upper_case_globals)]
 const iter_captures__doc: FnDoc = FnDoc {
     name: "iter_captures",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.",
     params: &[
         ParamDoc {
@@ -46,6 +51,11 @@ const iter_captures__doc: FnDoc = FnDoc {
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
         },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
+        },
     ],
     returns: "(function) Iterator yielding (integer, Node, table, table, integer).",
     guard: None,
@@ -56,7 +66,7 @@ const iter_captures__doc: FnDoc = FnDoc {
 #[allow(non_upper_case_globals)]
 const iter_matches__doc: FnDoc = FnDoc {
     name: "iter_matches",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.",
     params: &[
         ParamDoc {
@@ -78,6 +88,11 @@ const iter_matches__doc: FnDoc = FnDoc {
             name: "{stop_row?}",
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
+        },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
         },
     ],
     returns: "(function) Iterator yielding (integer, table, table, integer).",
@@ -134,19 +149,42 @@ lua_class! {
 /// Compiles a tree-sitter query string for {lang}.
 /// Throws if the language is unknown or the query has a syntax error.
 ///
+/// It yields while the query compiles, or blocks where Lua cannot yield, as
+/// in a `table.sort` comparator.
+///
 /// @param lang string Language name, e.g. `"lua"`.
 /// @param query string Tree-sitter S-expression query.
 /// @return (Query) Compiled query object.
 /// @example
 /// local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
-fn parse(_lua: &Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let ts_lang = Language::from_name(&lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?
-        .ts_language();
-    let q = Query::new(&ts_lang, &query)
-        .map_err(|e| mlua::Error::runtime(format!("query parse error: {e}")))?;
+async fn parse(lua: Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
+    let registered = Language::get(&lua, &lang)
+        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
+    let compile =
+        move || Query::new(registered.ts(), &query).map_err(|e| format!("query parse error: {e}"));
+    let q = off_lua_thread(&lua, compile)
+        .await
+        .map_err(mlua::Error::runtime)?;
     Ok(LuaQuery { inner: Arc::new(q) })
+}
+
+/// Runs {work} on its own thread while the calling Lua code yields, or in
+/// place when that code can't yield.
+async fn off_lua_thread<T: Send + 'static>(
+    lua: &Lua,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    // SAFETY: this runs in the first poll, inside the call, so the state is
+    // the live thread that called, and the check only reads it.
+    let can_yield = lua.exec_raw_lua(|raw| unsafe { ffi::lua_isyieldable(raw.state()) } != 0);
+    if !can_yield {
+        return work();
+    }
+    spawn_grammar_thread(work, identity)?
+        .await
+        .map_err(|_| WORKER_LOST_ERR.to_owned())?
+        .and_then(identity)
 }
 
 /// Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
@@ -176,9 +214,10 @@ lua_table! {
 
 struct IterArgs {
     lua_node: LuaNode,
-    source: String,
+    source: LuaString,
     start_row: Option<usize>,
     stop_row: Option<usize>,
+    max_start_depth: Option<u32>,
 }
 
 impl IterArgs {
@@ -194,19 +233,24 @@ impl IterArgs {
         let source = args_iter
             .next()
             .and_then(|v| match v {
-                LuaValue::String(s) => s.to_str().ok().map(|s| s.to_owned()),
+                LuaValue::String(s) => Some(s),
                 _ => None,
             })
             .ok_or_else(|| mlua::Error::runtime(format!("{fn_name}: expected source as arg 2")))?;
 
         let start_row = args_iter.next().and_then(lua_to_usize);
         let stop_row = args_iter.next().and_then(lua_to_usize);
+        let max_start_depth = match args_iter.next() {
+            Some(LuaValue::Table(opts)) => opts.opt(OPT_MAX_START_DEPTH)?,
+            _ => None,
+        };
 
         Ok(Self {
             lua_node: lua_node.clone(),
             source,
             start_row,
             stop_row,
+            max_start_depth,
         })
     }
 }
@@ -275,18 +319,20 @@ fn stateful_iter<E: IterEntry>(lua: &mlua::Lua, results: Vec<E>) -> mlua::Result
     })
 }
 
-fn new_cursor(start_row: Option<usize>, stop_row: Option<usize>) -> QueryCursor {
+fn new_cursor(args: &IterArgs) -> QueryCursor {
     let mut cursor = QueryCursor::new();
-    if let Some(start) = start_row {
-        let end = stop_row.unwrap_or(usize::MAX);
+    if let Some(start) = args.start_row {
+        let end = args.stop_row.unwrap_or(usize::MAX);
         cursor.set_point_range(tree_sitter::Point::new(start, 0)..tree_sitter::Point::new(end, 0));
     }
+    cursor.set_max_start_depth(args.max_start_depth);
     cursor
 }
 
 fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
@@ -315,8 +361,9 @@ fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureE
 }
 
 fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
@@ -597,5 +644,87 @@ fn lua_to_usize(v: LuaValue) -> Option<usize> {
         LuaValue::Integer(n) => Some(n as usize),
         LuaValue::Number(n) => Some(n as usize),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use futures::poll;
+    use mlua::Lua;
+
+    use super::off_lua_thread;
+    use crate::grammar::GRAMMAR_THREAD_NAME;
+
+    /// Only bounds a broken build that runs the work in place, where nothing
+    /// would ever open the gate.
+    const GATE_LIMIT: Duration = Duration::from_secs(10);
+    const GATE_NEVER_OPENED: &str = "the gate never opened";
+
+    /// A host whose `work()` waits for the gate, then answers the name of the
+    /// thread it ran on.
+    fn gated_host() -> (Lua, Sender<()>) {
+        let lua = Lua::new();
+        let (open, gate) = mpsc::channel();
+        let gate: Arc<Mutex<Receiver<()>>> = Arc::new(Mutex::new(gate));
+        let work = lua
+            .create_async_function(move |lua, ()| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    let work = move || {
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(GATE_LIMIT)
+                            .map_err(|_| GATE_NEVER_OPENED.to_owned())?;
+                        Ok(thread::current().name().map(str::to_owned))
+                    };
+                    off_lua_thread(&lua, work)
+                        .await
+                        .map_err(mlua::Error::runtime)
+                }
+            })
+            .unwrap();
+        lua.globals().set("work", work).unwrap();
+        (lua, open)
+    }
+
+    #[tokio::test]
+    async fn slow_work_leaves_the_lua_thread_free() {
+        let (lua, open) = gated_host();
+        let call = lua.load("return work()").into_function().unwrap();
+        let mut working = Box::pin(call.call_async::<Option<String>>(()));
+        assert!(poll!(&mut working).is_pending());
+
+        assert_eq!(lua.load("return 1 + 1").eval::<i64>().unwrap(), 2);
+
+        open.send(()).unwrap();
+        assert_eq!(working.await.unwrap().as_deref(), Some(GRAMMAR_THREAD_NAME));
+    }
+
+    #[tokio::test]
+    async fn work_where_lua_cannot_yield_runs_in_place() {
+        let (lua, open) = gated_host();
+        open.send(()).unwrap();
+        let ran_on: Option<String> = lua
+            .load(
+                r#"
+                local ran_on
+                table.sort({ 2, 1 }, function(a, b)
+                  ran_on = work()
+                  return a < b
+                end)
+                return ran_on
+                "#,
+            )
+            .into_function()
+            .unwrap()
+            .call_async(())
+            .await
+            .unwrap();
+        assert_eq!(ran_on.as_deref(), thread::current().name());
     }
 }

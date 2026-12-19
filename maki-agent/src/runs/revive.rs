@@ -7,15 +7,28 @@
 //! `max_retained` leave memory, the latter as tombstones.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime};
 
+use maki_providers::Message;
 use maki_storage::runs::{AckRec, JournalRecord, Replay, STATE_REVIVED, StateRec};
 
 use crate::session::StoredSession;
+use crate::types::AgentEvent;
+use crate::types::SubagentInfo;
 
+use super::agent;
 use super::agent::AgentRun;
 use super::broker::PermissionBroker;
-use super::inbox::MessageId;
-use super::*;
+use super::inbox::{InboxItem, MessageId};
+use super::journal;
+use super::transcript;
+use super::{
+    AckState, AgentLaunch, AgentSpec, DeliveryKind, DoneReason, NoticePolicy, RunKind, SendAck,
+    Terminal, Unit, UnitError, UnitHandle, UnitHub, UnitId, UnitKind, UnitName, UnitResult,
+    UnitState, UnitTable,
+};
 
 /// How many finished runs of an earlier process are kept as tombstones.
 const MAX_ADOPTED_TOMBSTONES: usize = 256;
@@ -307,7 +320,7 @@ impl UnitHub {
         table.promote(max_agents);
         let event = table.event_of(
             id,
-            AgentEvent::RunStateChanged {
+            AgentEvent::NativeRunStateChanged {
                 handle: handle.to_string(),
                 state: state.label().to_owned(),
             },
@@ -504,7 +517,7 @@ impl UnitHub {
         table.pool.drop_run(id);
         let event = table.event_of(
             id,
-            AgentEvent::RunFinished {
+            AgentEvent::NativeRunFinished {
                 handle,
                 reason: DoneReason::Completed.as_str().to_owned(),
                 detail: None,

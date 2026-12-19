@@ -7,7 +7,7 @@ use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
-    Mode, PlanTrigger, RESTORE_RUN_ID,
+    RESTORE_RUN_ID,
 };
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
@@ -74,7 +74,7 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
 }
 
 impl App {
-    fn bill(&mut self, chat_idx: usize, model: &str, usage: StoredTokenUsage) {
+    fn bill(&mut self, chat_idx: usize, model: &str, provider: &str, usage: StoredTokenUsage) {
         self.state.token_usage += TokenUsage::from(usage);
         add_cost(&mut self.state.cost, usage.cost);
         add_cost(&mut self.chats[chat_idx].cost, usage.cost);
@@ -86,7 +86,9 @@ impl App {
             &mut self.chats[chat_idx].list_cost,
             usage.subsidised_list_cost,
         );
-        self.state.session_mut().add_model_usage(model, usage);
+        self.state
+            .session_mut()
+            .add_model_usage(model, provider, usage);
     }
 
     /// Run-scoped delivery for the tab's own agent: restore snapshots go to
@@ -175,10 +177,12 @@ impl App {
             return;
         };
 
+        let origin = self.runs.observe(&envelope);
         maki_lua::agent_autocmd::dispatch(
             &self.lua_event_handle,
             &self.state.session.id,
             &envelope,
+            origin,
         );
 
         let subagent_id = envelope
@@ -234,12 +238,7 @@ impl App {
             return;
         };
 
-        let plan_path = if self.state.mode == Mode::Plan {
-            self.state.plan.path()
-        } else {
-            None
-        };
-        let result = self.chats[chat_idx].handle_event(event, plan_path);
+        let result = self.chats[chat_idx].handle_event(event);
 
         if is_plugin_task {
             self.end_plugin_prompt(chat_idx, result);
@@ -343,11 +342,6 @@ impl App {
     }
 
     fn record_tool_done(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
-        if self.state.mode == Mode::Plan
-            && self.state.plan.path().is_some_and(|pp| done.wrote_to(pp))
-        {
-            self.transition_plan(PlanTrigger::WriteDone);
-        }
         self.state
             .session_mut()
             .insert_tool_output(done.id.clone(), done.output.clone());
@@ -370,6 +364,7 @@ impl App {
             self.bill(
                 chat_idx,
                 &tc.model,
+                &tc.provider,
                 tc.usage
                     .billed_with_subsidised_list_cost(tc.cost, tc.subsidised_list_cost),
             );
@@ -379,7 +374,7 @@ impl App {
             self.set_context_size(chat_idx, ctx_size);
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {
-                let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
+                let formatted = tc.usage.format_total_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
             }
         }
@@ -566,7 +561,11 @@ impl App {
         if plugin.is_none() {
             self.chat_index.insert(id.clone(), idx);
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
-            if let Some(ref model) = subagent.model {
+            // The row sits in the main chat, so its parent runs the session
+            // model, and only another model is worth naming.
+            if let Some(model) = &subagent.model
+                && *model != self.state.model.spec()
+            {
                 self.chats[MAIN_CHAT].update_tool_model(id, model);
             }
         }

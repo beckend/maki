@@ -22,16 +22,17 @@ use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, select_all};
+use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    AgentConfig, AgentEvent, CancelToken, CompactReason, Envelope, HostPrompt, McpCommand,
+    AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
-use maki_config::{ModelPolicy, ProjectConfig, UiConfig};
+use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -75,11 +76,12 @@ use crate::app::{
     turn_response,
 };
 use crate::appearance::{self, Background};
+use crate::backend::Tui;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
-use crate::components::usage_modal::UsageFetchState;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
@@ -100,6 +102,7 @@ const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
 const FORKED_MSG: &str = "Forked, {key} to switch back";
+const SUSPEND_UNAVAILABLE_MSG: &str = "Ctrl+Z needs a job control shell";
 const CWD_GONE_FLASH: &str = "current directory no longer exists. /cd to move elsewhere";
 /// A `/reload` cannot ask the terminal: its input reader owns the tty.
 const RESTART_FOR_BACKGROUND: &str =
@@ -440,17 +443,6 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
     }
 }
 
-/// `maki.model.set`'s answer, with whatever model the session is on by now.
-fn apply_settings(app: &mut App, thinking: Option<String>, fast: Option<bool>) -> UiReply {
-    if let Some(thinking) = thinking {
-        app.set_thinking(&thinking)?;
-    }
-    if let Some(fast) = fast {
-        app.set_fast(fast)?;
-    }
-    Ok(app.model_state())
-}
-
 struct SessionRuntime {
     app: App,
     handles: AgentHandles,
@@ -463,8 +455,11 @@ struct SessionRuntime {
     /// This session's model and provider, one cell per runtime and never
     /// shared. The agent loop reads it at the start of every turn, and a
     /// background tab must not get dragged onto the model another tab just
-    /// picked. Only `apply_model` writes it, on the UI thread.
+    /// picked. Only `apply_model` writes it, on the UI thread, as [`Self::base`]
+    /// under the session's context window cap.
     slot: Arc<ArcSwap<ModelSlot>>,
+    /// The shared per-spec slot this tab runs on, before its cap.
+    base: Arc<ModelSlot>,
 }
 
 impl SessionRuntime {
@@ -527,7 +522,10 @@ impl SpawnCtx {
         let session = &open.session;
         let resumed = !session.messages().is_empty();
         let permissions = Arc::new(self.permissions.fork());
-        let cell = Arc::new(ArcSwap::from(Arc::clone(&slot)));
+        let cell = Arc::new(ArcSwap::from(capped_slot(
+            &slot,
+            session.meta.context_window,
+        )));
         let handles = AgentHandles::spawn(
             &cell,
             Resumed {
@@ -588,34 +586,74 @@ impl SpawnCtx {
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             slot: cell,
+            base: slot,
         }
     }
+}
+
+/// A tab's own slot: the shared one under its session's context window cap.
+fn capped_slot(base: &Arc<ModelSlot>, cap: Option<u32>) -> Arc<ModelSlot> {
+    base.model.capped_context(cap).map_or_else(
+        || Arc::clone(base),
+        |model| {
+            Arc::new(ModelSlot {
+                model,
+                provider: Arc::clone(&base.provider),
+            })
+        },
+    )
 }
 
 /// A plugin polling a slug needs the live instance whatever tab it is in:
 /// after a failover the original slug may only be served by a background
 /// session. Fresh providers keep headless and no-session answers consistent.
+/// The live provider for `slug` if any tab still serves it, else a fresh one.
+/// Shared by the `/usage` quota fetch and the Lua `fetch_provider_usage` reply.
+async fn resolve_provider_for_slug(
+    live: &[(Arc<str>, Arc<dyn Provider>)],
+    slug: &str,
+) -> Result<Arc<dyn Provider>, String> {
+    if let Some((_, provider)) = live.iter().find(|(s, _)| &**s == slug) {
+        return Ok(Arc::clone(provider));
+    }
+    let lookup = slug.to_owned();
+    blocking(move || maki_providers::provider::provider_for_slug(&lookup, Timeouts::default()))
+        .await
+        .map(Arc::from)
+        .map_err(|e| e.user_message())
+}
+
 async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
-    let live = slots.iter().find_map(|slot| {
-        let slot = slot.load_full();
-        (slot.model.provider.as_ref() == slug.as_str()).then(|| Arc::clone(&slot.provider))
-    });
-    match live {
-        Some(provider) => fetch_provider_usage(provider.as_ref(), &slug).await,
-        None => {
-            let lookup = slug.clone();
-            let provider = blocking(move || {
-                maki_providers::provider::provider_for_slug(&lookup, Timeouts::default())
-            })
-            .await
-            .map_err(|e| e.user_message())?;
-            fetch_provider_usage(provider.as_ref(), &slug).await
-        }
+    let live: Vec<(Arc<str>, Arc<dyn Provider>)> = slots
+        .iter()
+        .map(|slot| {
+            let slot = slot.load_full();
+            (Arc::clone(&slot.model.provider), Arc::clone(&slot.provider))
+        })
+        .collect();
+    let provider = resolve_provider_for_slug(&live, &slug).await?;
+    fetch_provider_usage(provider.as_ref(), &slug).await
+}
+
+/// One provider's quota for the `/usage` modal, resolving the provider through
+/// [`resolve_provider_for_slug`].
+async fn provider_quota_for_slug(
+    live: &[(Arc<str>, Arc<dyn Provider>)],
+    slug: &str,
+) -> UsageFetchState {
+    let provider = match resolve_provider_for_slug(live, slug).await {
+        Ok(provider) => provider,
+        Err(message) => return UsageFetchState::Error(message),
+    };
+    match provider.fetch_usage().await {
+        Ok(Some(usage)) => UsageFetchState::Ready(usage),
+        Ok(None) => UsageFetchState::Unsupported,
+        Err(e) => UsageFetchState::Error(e.user_message()),
     }
 }
 
 pub(crate) struct EventLoop<'t> {
-    terminal: &'t mut ratatui::DefaultTerminal,
+    terminal: &'t mut Tui,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     /// The `(session, task)` pair whose transcript was on screen last frame.
@@ -676,11 +714,12 @@ struct Pick {
 enum PickOrigin {
     /// The model picker or a login, which flash a failure.
     Picker,
-    /// `maki.model.set`, whose thinking and fast go on top of the new model
-    /// before it answers.
+    /// `maki.model.set`, whose thinking, fast and context window go on top of
+    /// the new model before it answers.
     Lua {
         thinking: Option<String>,
         fast: Option<bool>,
+        context_window: Option<Option<u32>>,
         reply_tx: oneshot::Sender<UiReply>,
     },
 }
@@ -910,10 +949,7 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
 }
 
 impl<'t> EventLoop<'t> {
-    pub(crate) async fn new(
-        terminal: &'t mut ratatui::DefaultTerminal,
-        params: EventLoopParams,
-    ) -> Result<Self> {
+    pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
             mut model,
             needs_login,
@@ -1287,6 +1323,7 @@ impl<'t> EventLoop<'t> {
             AgentEvent::QueueDrained => {
                 if current {
                     rt.notifications.on_drain();
+                    rt.app.on_queue_drained();
                 }
                 return;
             }
@@ -1382,11 +1419,10 @@ impl<'t> EventLoop<'t> {
                     let _ = event_tx.send(WinEvent::Close);
                     return;
                 };
-                let app = &mut self.sessions[idx].app;
-                app.float_mgr.open(buf, config, focus, event_tx, cmd_rx);
-                if focus {
-                    app.transition_plan(crate::app::mode::PlanTrigger::InteractivePrompt);
-                }
+                self.sessions[idx]
+                    .app
+                    .float_mgr
+                    .open(buf, config, focus, event_tx, cmd_rx);
             }
             UiAction::Session { req, reply_tx } => {
                 self.handle_session_request(req, reply_tx);
@@ -1679,7 +1715,7 @@ impl<'t> EventLoop<'t> {
         for index in 0..self.sessions.len() {
             if let Some(request) = self.sessions[index].app.take_requested_compact() {
                 self.sessions[index].app.mark_compacting();
-                self.queue_compact(index, request.instructions, CompactReason::Requested);
+                self.queue_compact(index, CompactTrigger::Requested(request));
                 dirty = Dirty::YES;
             }
             // A run notice in the hub's inbox asks for a turn of its own: the
@@ -1699,13 +1735,12 @@ impl<'t> EventLoop<'t> {
 
     /// Pushes a compaction to the queue, so a mid-run request lands at the
     /// run's next boundary instead of racing its history.
-    fn queue_compact(&mut self, idx: usize, instructions: Option<String>, reason: CompactReason) {
+    fn queue_compact(&mut self, idx: usize, trigger: CompactTrigger) {
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications();
         rt.handles.queue.push(QueueItem::Compact(Compaction {
             run_id: rt.app.run_id,
-            instructions,
-            reason,
+            trigger,
             workflow: rt.app.state.workflow,
         }));
     }
@@ -1905,10 +1940,12 @@ impl<'t> EventLoop<'t> {
                 spec: Some(spec),
                 thinking,
                 fast,
+                context_window,
             } => {
                 let origin = PickOrigin::Lua {
                     thinking,
                     fast,
+                    context_window,
                     reply_tx,
                 };
                 return self.change_model(spec, origin);
@@ -1917,7 +1954,8 @@ impl<'t> EventLoop<'t> {
                 spec: None,
                 thinking,
                 fast,
-            } => apply_settings(self.focused_app(), thinking, fast),
+                context_window,
+            } => self.apply_settings(self.focused, thinking, fast, context_window),
         };
         let _ = reply_tx.send(reply);
     }
@@ -1994,7 +2032,7 @@ impl<'t> EventLoop<'t> {
         };
         // An inherited model's slot is already built and sitting right here.
         if inherits_model {
-            let slot = self.sessions[self.focused].slot.load_full();
+            let slot = Arc::clone(&self.sessions[self.focused].base);
             self.show_created(created, slot, None);
         } else {
             let spec = created.open.session.model.clone();
@@ -2198,7 +2236,7 @@ impl<'t> EventLoop<'t> {
             Ok(slot) => {
                 for idx in 0..self.sessions.len() {
                     let rt = &self.sessions[idx];
-                    if on_spec(rt) && !Arc::ptr_eq(&rt.slot.load(), slot) {
+                    if on_spec(rt) && !Arc::ptr_eq(&rt.base, slot) {
                         self.apply_model(idx, Arc::clone(slot));
                     }
                 }
@@ -2417,7 +2455,31 @@ impl<'t> EventLoop<'t> {
         let rt = &mut self.sessions[idx];
         rt.app.state.update_model(&slot.model);
         rt.app.usage_slot.store(None);
-        rt.slot.store(slot);
+        rt.slot
+            .store(capped_slot(&slot, rt.app.state.context_window));
+        rt.base = slot;
+    }
+
+    /// `maki.model.set`'s answer, with whatever model the session is on by now.
+    fn apply_settings(
+        &mut self,
+        idx: usize,
+        thinking: Option<String>,
+        fast: Option<bool>,
+        context_window: Option<Option<u32>>,
+    ) -> UiReply {
+        let app = &mut self.sessions[idx].app;
+        if let Some(thinking) = thinking {
+            app.set_thinking(&thinking)?;
+        }
+        if let Some(fast) = fast {
+            app.set_fast(fast)?;
+        }
+        if let Some(window) = context_window {
+            app.state.set_context_window(window);
+            self.apply_model(idx, Arc::clone(&self.sessions[idx].base));
+        }
+        Ok(self.sessions[idx].app.model_state())
     }
 
     /// Discovery landed or a provider was re-authenticated. Invalidating alone
@@ -2447,7 +2509,7 @@ impl<'t> EventLoop<'t> {
     /// The fork runs on the model of the session it came from, whose slot is
     /// already built.
     fn open_fork(&mut self, idx: usize, open: OpenSession) {
-        let slot = self.sessions[idx].slot.load_full();
+        let slot = Arc::clone(&self.sessions[idx].base);
         let fork = self.push_runtime(self.ctx.spawn_runtime(open, slot));
         self.set_focused(fork);
         let id = self.sessions[self.focused].id();
@@ -2496,6 +2558,8 @@ impl<'t> EventLoop<'t> {
             Action::RewindAgent(history) => self.respawn_agent(idx, history, Respawn::Rewind),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
+            Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),
+            Action::RebuildModel => self.rebuild_models(),
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::AssignTier(spec, tier) => {
                 self.persist_tiers(model_registry::set(spec, tier));
@@ -2504,7 +2568,7 @@ impl<'t> EventLoop<'t> {
                 self.persist_tiers(model_registry::unset(&spec, tier));
             }
             Action::Compact(instructions) => {
-                self.queue_compact(idx, instructions, CompactReason::Manual);
+                self.queue_compact(idx, CompactTrigger::Manual(instructions));
             }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
@@ -2533,11 +2597,26 @@ impl<'t> EventLoop<'t> {
                 self.open_editor(idx, &path);
             }
             Action::OpenUrl(url) => {
-                spawn_blocking(move || {
-                    if let Err(e) = open::that_detached(&url) {
+                if maki_providers::browser::browser_env_uses_tty() {
+                    let result = {
+                        let _pause = self.input.pause();
+                        terminal::teardown();
+                        let result = maki_providers::open_url(&url);
+                        terminal::resume(self.terminal);
+                        result
+                    };
+                    self.focus.on_resume();
+                    if let Err(e) = result {
                         warn!(error = %e, url, "failed to open browser");
                     }
-                });
+                } else {
+                    // A GUI launcher may wait on xdg-settings; keep it off the UI thread.
+                    drop(spawn_blocking(move || {
+                        if let Err(e) = maki_providers::open_url(&url) {
+                            warn!(error = %e, url, "failed to open browser");
+                        }
+                    }));
+                }
             }
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
@@ -2561,6 +2640,9 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
+            Action::Suspend if !terminal::can_suspend() => {
+                self.sessions[idx].app.flash(SUSPEND_UNAVAILABLE_MSG.into())
+            }
             Action::Suspend => {
                 self.clear_program_status();
                 let _pause = self.input.pause();
@@ -2600,10 +2682,12 @@ impl<'t> EventLoop<'t> {
         if let PickOrigin::Lua {
             thinking,
             fast,
+            context_window,
             reply_tx,
         } = pick.origin
         {
-            let _ = reply_tx.send(apply_settings(&mut self.sessions[idx].app, thinking, fast));
+            let reply = self.apply_settings(idx, thinking, fast, context_window);
+            let _ = reply_tx.send(reply);
         }
     }
 
@@ -2655,16 +2739,56 @@ impl<'t> EventLoop<'t> {
 
     fn refresh_usage(&mut self) {
         let rt = &self.sessions[self.focused];
-        let provider = Arc::clone(&rt.slot.load().provider);
+        let current = Arc::clone(&rt.slot.load().model.provider);
+        let mut slugs: Vec<Arc<str>> = vec![Arc::clone(&current)];
+        // Providers named by the session's rows, keyed `provider/id`. Dedup: a
+        // provider with several models must yield one quota entry, or the merge
+        // loop fills the first copy twice and the rest sit on `Loading` forever.
+        for key in rt.app.state.session.usage_by_spec().keys() {
+            if let Some((provider, _)) = key.split_once('/')
+                && !slugs.iter().any(|s| &**s == provider)
+            {
+                slugs.push(Arc::from(provider));
+            }
+        }
         let slot = Arc::clone(&rt.app.usage_slot);
-        slot.store(Some(Arc::new(UsageFetchState::Loading)));
+        slot.store(Some(Arc::new(
+            slugs
+                .iter()
+                .map(|slug| ProviderQuota {
+                    slug: Arc::clone(slug),
+                    state: UsageFetchState::Loading,
+                })
+                .collect::<Vec<_>>(),
+        )));
+        let live: Vec<(Arc<str>, Arc<dyn Provider>)> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let loaded = s.slot.load();
+                (
+                    Arc::clone(&loaded.model.provider),
+                    Arc::clone(&loaded.provider),
+                )
+            })
+            .collect();
+        let live = Arc::new(live);
         tokio::spawn(async move {
-            let state = match provider.fetch_usage().await {
-                Ok(Some(usage)) => UsageFetchState::Ready(usage),
-                Ok(None) => UsageFetchState::Unsupported,
-                Err(e) => UsageFetchState::Error(e.user_message()),
-            };
-            slot.store(Some(Arc::new(state)));
+            let mut pending = FuturesUnordered::new();
+            for slug in slugs {
+                let live = Arc::clone(&live);
+                pending.push(async move {
+                    let state = provider_quota_for_slug(&live, &slug).await;
+                    (slug, state)
+                });
+            }
+            let mut merged = slot.load_full().map(|v| (*v).clone()).unwrap_or_default();
+            while let Some((slug, state)) = pending.next().await {
+                if let Some(q) = merged.iter_mut().find(|q| q.slug == slug) {
+                    q.state = state;
+                }
+                slot.store(Some(Arc::new(merged.clone())));
+            }
         });
     }
 
@@ -2691,6 +2815,20 @@ impl<'t> EventLoop<'t> {
             .persist(move |dir| model_registry::persist_overrides(dir, &overrides));
     }
 
+    /// An "always" answer saved a session copy into every tab, while a
+    /// removal from the permissions file happens in one tab. The reload hands
+    /// the other tabs over with their copies unless they go now.
+    fn drop_reloaded_rules(
+        managers: impl IntoIterator<Item = impl AsRef<PermissionManager>>,
+        rules: &[PermissionRule],
+    ) {
+        for manager in managers {
+            for rule in rules {
+                manager.as_ref().remove_session_rule(rule);
+            }
+        }
+    }
+
     async fn shutdown(mut self) -> ShutdownReport {
         let started = Instant::now();
         let mut phase_start = started;
@@ -2700,6 +2838,13 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request.clone();
+        if matches!(exit, ExitRequest::Reload) {
+            let removals = std::mem::take(&mut self.sessions[self.focused].app.saved_rule_removals);
+            Self::drop_reloaded_rules(
+                self.sessions.iter().map(|rt| &rt.app.permissions),
+                &removals,
+            );
+        }
         if !self.sessions[self.focused].app.exits_on_done() {
             self.clear_program_status();
         }
@@ -2799,8 +2944,10 @@ mod tests {
     use crate::agent::model_slots::tests::{OTHER_SPEC, STARTUP_SPEC, slots, strict_policy};
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_turn,
-        open_question_float, streaming_app, test_app,
+        open_question_float, streaming_app, test_app, test_permissions,
     };
+    use maki_config::{Effect, ToolKey};
+
     use crate::components::BackgroundOutcome;
     use maki_agent::DoneReason;
     use maki_providers::provider::BoxFuture;
@@ -2912,6 +3059,55 @@ mod tests {
             .unwrap();
         assert_eq!(reply["plan"], json!("lite"));
         assert_eq!(reply["limits"][0]["label"], json!("rotated key"));
+    }
+
+    /// A background tab that never saw the `/permissions` removal must not
+    /// carry its session copy through the reload.
+    #[test]
+    fn drop_reloaded_rules_clears_the_copy_in_every_tab() {
+        let managers = [test_permissions(false), test_permissions(false)];
+        let tool = ToolKey::parse("deepwiki.search").unwrap();
+        let copy = PermissionRule {
+            tool: tool.clone(),
+            scope: Some("*".into()),
+            effect: Effect::Deny,
+        };
+        for manager in &managers {
+            manager.load_session_rules(vec![copy.clone()]);
+        }
+
+        EventLoop::drop_reloaded_rules(
+            managers.iter(),
+            &[PermissionRule {
+                tool,
+                scope: None,
+                effect: Effect::Deny,
+            }],
+        );
+
+        for manager in &managers {
+            assert!(manager.session_rules_snapshot().is_empty());
+        }
+    }
+
+    const CAP: u32 = 50_000;
+
+    /// Every install derives from the shared slot, so lifting a cap brings
+    /// the model's own window back instead of keeping the last cap.
+    #[test]
+    fn capped_slot_derives_from_the_shared_slot() {
+        let base = Arc::new(ModelSlot {
+            model: Model::from_spec("anthropic/claude-opus-4-6").unwrap(),
+            provider: Arc::new(QuotaProvider { usage: None }),
+        });
+        let window = base.model.context_window;
+
+        let capped = capped_slot(&base, Some(CAP));
+        assert_eq!(capped.model.context_window, CAP);
+        assert!(Arc::ptr_eq(&capped.provider, &base.provider));
+
+        assert!(Arc::ptr_eq(&capped_slot(&base, None), &base));
+        assert!(Arc::ptr_eq(&capped_slot(&base, Some(window + 1)), &base));
     }
 
     #[test]

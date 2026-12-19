@@ -353,7 +353,7 @@ async fn a_waking_notice_to_main_sends_one_event() {
     let mut events = rig.events.lock().await;
     let seen = drain_events(&mut events)
         .into_iter()
-        .filter(|e| matches!(e.event, AgentEvent::RunNotice { wake: true }))
+        .filter(|e| matches!(e.event, AgentEvent::NativeRunNotice { wake: true }))
         .count();
     assert_eq!(seen, 1);
 }
@@ -368,7 +368,7 @@ async fn quiet_notice_never_wakes_and_never_sends_an_event() {
     assert!(
         drain_events(&mut events)
             .into_iter()
-            .all(|e| !matches!(e.event, AgentEvent::RunNotice { .. }))
+            .all(|e| !matches!(e.event, AgentEvent::NativeRunNotice { .. }))
     );
     assert_eq!(rig.hub.pending_notices(rig.hub.main()).len(), 1);
 }

@@ -1,14 +1,11 @@
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::convert::identity;
 use std::io;
 use std::iter::successors;
 
-use htmd::element_handler::{HandlerResult, Handlers};
-use htmd::node::{Node, NodeType};
+use htmd::HtmlToMarkdown;
+use htmd::node::{Node, NodeType, Tree};
 use htmd::options::{BulletListMarker, Options};
-use htmd::{Element, HtmlToMarkdown};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, LuaString, Result as LuaResult, Table};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -26,13 +23,6 @@ const INLINE_TAGS: [&str; 32] = [
     "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub",
     "sup", "time", "tt", "u", "var", "wbr",
 ];
-const TABLE_TAG: &str = "table";
-const CELL_TAGS: [&str; 2] = ["td", "th"];
-const HEADER_TAGS: [&str; 2] = ["th", "thead"];
-const CELL_END: char = '|';
-/// A pipe inside a cell is escaped, so only a cell's end has a bare one after a space.
-const PADDED_CELL_END: &str = " |";
-const SEPARATOR_CELL: &str = "---";
 const LIST_MARKER_SPACING: u8 = 1;
 
 thread_local! {
@@ -43,57 +33,16 @@ thread_local! {
     static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
 }
 
-fn has_header(node: &Node<'_>) -> bool {
-    node.children().iter().any(|child| match child.tag_name() {
-        Some(tag) if HEADER_TAGS.contains(&tag) => true,
-        Some(TABLE_TAG) => false,
-        _ => has_header(&child),
-    })
-}
-
-/// htmd's own rule for writing a table as pipe rows. Any other table comes
-/// out as its cells' content, where a line that starts with `|` is somebody's
-/// code and not ours to touch.
-fn is_pipe_table(table: &Node<'_>) -> bool {
-    let in_cell = successors(table.parent(), Node::parent).any(|ancestor| {
-        ancestor
-            .tag_name()
-            .is_some_and(|tag| CELL_TAGS.contains(&tag))
-    });
-    !in_cell && has_header(table)
-}
-
-/// htmd pads every cell to its column's width, so one long cell costs its
-/// length again in every other row. Markdown needs none of it.
-fn unpad_table(table: HandlerResult) -> HandlerResult {
-    let content = table.content.split_inclusive('\n').map(unpad_row).collect();
-    HandlerResult { content, ..table }
-}
-
-fn unpad_row(line: &str) -> Cow<'_, str> {
-    let Some(cells) = line
-        .trim_end_matches('\n')
-        .strip_prefix(CELL_END)
-        .and_then(|row| row.strip_suffix(PADDED_CELL_END))
-    else {
-        return Cow::Borrowed(line);
-    };
-    let cells: Vec<&str> = cells.split(PADDED_CELL_END).map(str::trim).collect();
-    let is_separator = cells
-        .iter()
-        .all(|cell| cell.len() >= SEPARATOR_CELL.len() && cell.bytes().all(|b| b == b'-'));
-    let mut row = String::from(CELL_END);
-    for cell in cells {
-        let cell = if is_separator { SEPARATOR_CELL } else { cell };
-        if !cell.is_empty() {
-            row.push(' ');
-            row.push_str(cell);
-        }
-        row.push(' ');
-        row.push(CELL_END);
-    }
-    row.push('\n');
-    Cow::Owned(row)
+/// The first element with one of `root_tags`, or the whole document when the
+/// page has none.
+fn content_root<'a>(tree: &'a Tree, root_tags: &[String]) -> Node<'a> {
+    let document = tree.root();
+    document
+        .find(|node| {
+            node.tag_name()
+                .is_some_and(|tag| root_tags.iter().any(|root| root == tag))
+        })
+        .unwrap_or(document)
 }
 
 /// Convert an HTML string to Markdown.
@@ -101,7 +50,9 @@ fn unpad_row(line: &str) -> Cow<'_, str> {
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
-/// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+/// @param opts table? Options:
+///   `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 /// @return (string?, string?) Markdown text on success, or nil plus an error message.
 /// @example
 /// local md, err = maki.text.html_to_markdown("<h1>Hello</h1><p>world</p>")
@@ -117,31 +68,23 @@ async fn html_to_markdown(
 ) -> LuaResult<Pair<String>> {
     let html = html.to_string_lossy();
     let skip_tags: Vec<String> = opts.as_ref().opt("skip_tags")?.unwrap_or_default();
+    let root_tags: Vec<String> = opts.as_ref().opt("root_tags")?.unwrap_or_default();
     Ok(pair(
         spawn_blocking(move || {
-            let mut builder = HtmlToMarkdown::builder()
-                .options(Options {
-                    bullet_list_marker: BulletListMarker::Dash,
-                    ul_bullet_spacing: LIST_MARKER_SPACING,
-                    ol_number_spacing: LIST_MARKER_SPACING,
-                    ..Options::default()
-                })
-                .add_handler(
-                    vec![TABLE_TAG],
-                    |handlers: &dyn Handlers, element: &Element| {
-                        let unpad = if is_pipe_table(element.node) {
-                            unpad_table
-                        } else {
-                            identity
-                        };
-                        handlers.fallback(element).map(unpad)
-                    },
-                );
+            let mut builder = HtmlToMarkdown::builder().options(Options {
+                bullet_list_marker: BulletListMarker::Dash,
+                ul_bullet_spacing: LIST_MARKER_SPACING,
+                ol_number_spacing: LIST_MARKER_SPACING,
+                pad_table_cells: false,
+                ..Options::default()
+            });
             // htmd asserts on an empty tag list.
             if !skip_tags.is_empty() {
                 builder = builder.skip_tags(skip_tags.iter().map(String::as_str).collect());
             }
-            builder.build().convert(&html)
+            let converter = builder.build();
+            let tree = converter.html_to_tree(&html)?;
+            converter.convert(content_root(&tree, &root_tags))
         })
         .await
         .map_err(mlua::Error::external)?
@@ -155,7 +98,9 @@ async fn html_to_markdown(
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
-/// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+/// @param opts table? Options:
+///   `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 /// @return (string?, string?) Plain text on success, or nil plus an error message.
 /// @example
 /// local text, err = maki.text.html_to_text("<h1>Fish &amp; chips</h1><p>to <b>go</b></p>")
@@ -165,8 +110,9 @@ async fn html_to_markdown(
 async fn html_to_text(_lua: Lua, html: LuaString, opts: Option<Table>) -> LuaResult<Pair<String>> {
     let html = html.to_string_lossy();
     let skip_tags: Vec<String> = opts.as_ref().opt("skip_tags")?.unwrap_or_default();
+    let root_tags: Vec<String> = opts.as_ref().opt("root_tags")?.unwrap_or_default();
     Ok(pair(
-        spawn_blocking(move || visible_text(&html, &skip_tags))
+        spawn_blocking(move || visible_text(&html, &skip_tags, &root_tags))
             .await
             .map_err(mlua::Error::external)?
             .map_err(|e| format!("html_to_text: {e}")),
@@ -187,12 +133,12 @@ enum Step<'a> {
     EndPre,
 }
 
-fn visible_text(html: &str, skip_tags: &[String]) -> io::Result<String> {
+fn visible_text(html: &str, skip_tags: &[String], root_tags: &[String]) -> io::Result<String> {
     let mut text = String::new();
     let mut gap = Gap::None;
     let mut pre_depth = 0usize;
     let tree = HtmlToMarkdown::new().html_to_tree(html)?;
-    let mut steps = vec![Step::Visit(tree.root())];
+    let mut steps = vec![Step::Visit(content_root(&tree, root_tags))];
     while let Some(step) = steps.pop() {
         let node = match step {
             Step::Visit(node) => node,
@@ -458,9 +404,13 @@ mod tests {
     const LOSSY_TEXT: &str = "caf\u{fffd} cr\u{fffd}me";
     const PAGE_BODY: &str = "body";
     const TEXT_SKIP_TAGS: [&str; 3] = ["script", "style", "noscript"];
+    const SKIP_TAGS_OPTION: &str = "skip_tags";
+    const ROOT_TAGS_OPTION: &str = "root_tags";
+    const ROOT_TAGS: [&str; 1] = ["main"];
+    const LANDMARK_PAGE: &str = r#"<header><a href="/">Home</a></header><main><p>body</p></main><main><p>second</p></main><footer>legal</footer>"#;
     const PADDED_TABLE: &[u8] = b"<table><tr><th>a</th><th>b</th></tr><tr><td>a much longer cell</td><td></td></tr><tr><td>x | y</td><td><code>a|b</code></td></tr><tr><td>-</td><td>-</td></tr></table>";
     const UNPADDED_TABLE: &str =
-        "| a | b |\n| --- | --- |\n| a much longer cell | |\n| x \\| y | `a\\|b` |\n| \\- | \\- |";
+        "| a | b |\n| - | - |\n| a much longer cell |   |\n| x \\| y | `a\\|b` |\n| \\- | \\- |";
     const CODE_IN_LAYOUT_TABLE: &[u8] = b"<table><tr><td>1</td><td><pre><code>| id  | name |\n| --- | ---- |\n| 1   | a    |</code></pre></td></tr></table>";
     const ALIGNED_CODE: &str = "1\n\n```\n| id  | name |\n| --- | ---- |\n| 1   | a    |\n```";
     const LISTS: &[u8] = b"<ul><li>one<ul><li>nested</li></ul></li></ul><ol><li>first</li></ol><pre>| kept    |</pre>";
@@ -529,14 +479,12 @@ mod tests {
         lua
     }
 
-    async fn to_markdown(html: &[u8], skip_tags: Option<&[&str]>) -> String {
+    async fn to_markdown(html: &[u8], tag_option: Option<(&str, &[&str])>) -> String {
         let lua = lua_with_text();
         let text: Table = lua.globals().get("text").unwrap();
         let convert: Function = text.get("html_to_markdown").unwrap();
-        let opts = skip_tags.map(|tags| {
-            lua.create_table_from([("skip_tags", tags.to_vec())])
-                .unwrap()
-        });
+        let opts =
+            tag_option.map(|(name, tags)| lua.create_table_from([(name, tags.to_vec())]).unwrap());
         let (markdown, error): (String, Option<String>) = convert
             .call_async((lua.create_string(html).unwrap(), opts))
             .await
@@ -568,12 +516,32 @@ mod tests {
         skip_tags: &[&str],
         expected: &str,
     ) {
-        assert_eq!(to_markdown(input, Some(skip_tags)).await, expected);
+        assert_eq!(
+            to_markdown(input, Some((SKIP_TAGS_OPTION, skip_tags))).await,
+            expected
+        );
+    }
+
+    #[test_case(LANDMARK_PAGE.as_bytes(), PAGE_BODY ; "first_match")]
+    #[test_case(PAGE_BODY.as_bytes(), PAGE_BODY ; "whole_page_without_a_match")]
+    #[tokio::test]
+    async fn root_tags_narrow_markdown_to_one_element(input: &[u8], expected: &str) {
+        assert_eq!(
+            to_markdown(input, Some((ROOT_TAGS_OPTION, &ROOT_TAGS))).await,
+            expected
+        );
+    }
+
+    #[test_case(LANDMARK_PAGE, PAGE_BODY ; "first_match")]
+    #[test_case(PAGE_BODY, PAGE_BODY ; "whole_page_without_a_match")]
+    fn root_tags_narrow_text_to_one_element(html: &str, expected: &str) {
+        let root_tags = ROOT_TAGS.map(str::to_owned);
+        assert_eq!(visible_text(html, &[], &root_tags).unwrap(), expected);
     }
 
     fn to_text(html: &str) -> String {
         let skip_tags = TEXT_SKIP_TAGS.map(str::to_owned);
-        visible_text(html, &skip_tags).unwrap()
+        visible_text(html, &skip_tags, &[]).unwrap()
     }
 
     #[test_case("<div><p>Hello <b>wor</b>ld</p></div>", "Hello world" ; "inline_tags_leave_no_gap")]

@@ -63,7 +63,7 @@ const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
-const NOTICE_DETAIL_DIM: f32 = 0.7;
+const NOTICE_DETAIL_DIM: f32 = 0.25;
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -288,6 +288,12 @@ impl MessagesPanel {
     pub fn text_delta(&mut self, text: &str) {
         self.flush_thinking();
         self.streaming_text.push(text);
+    }
+
+    pub fn progress_update(&mut self, text: String) {
+        self.flush();
+        self.messages
+            .push(DisplayMessage::new(DisplayRole::Assistant, text));
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
@@ -782,6 +788,14 @@ impl MessagesPanel {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages.iter().rev().find_map(|msg| match &msg.role {
             DisplayRole::Tool(tool) if tool.id == tool_id => msg.turn_usage.as_deref(),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
             _ => None,
         })
     }
@@ -1873,10 +1887,12 @@ fn message_images(
     msg.images
         .iter()
         .map(|source| (source.clone(), Some(IMAGE_PLACEHOLDER)))
-        .chain(match msg.tool_output.as_deref() {
-            Some(ToolOutput::Image { source, .. }) => Some((source.clone(), None)),
-            _ => None,
-        })
+        .chain(
+            msg.tool_output
+                .iter()
+                .flat_map(|output| output.images())
+                .map(|source| (source.clone(), None)),
+        )
 }
 
 fn message_style(role: &DisplayRole) -> RoleStyle {

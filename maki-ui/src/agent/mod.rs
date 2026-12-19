@@ -767,7 +767,7 @@ mod tests {
     }
 
     /// A finished shell run leaves a waking notice in `main`'s inbox and one
-    /// `RunNotice` event, so the event loop wakes; the claim says yes once, and
+    /// `NativeRunNotice` event, so the event loop wakes; the claim says yes once, and
     /// nothing is left to start a second turn once the run drained it.
     #[test]
     fn run_notice_wakes_idle_main() {
@@ -811,7 +811,7 @@ mod tests {
         let end = std::time::Instant::now() + LONG_TIMEOUT;
         while std::time::Instant::now() < end {
             while let Ok(envelope) = handles.agent_rx.try_recv() {
-                if matches!(envelope.event, AgentEvent::RunNotice { wake: true }) {
+                if matches!(envelope.event, AgentEvent::NativeRunNotice { wake: true }) {
                     return true;
                 }
             }

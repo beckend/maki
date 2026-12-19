@@ -17,6 +17,7 @@ pub(crate) mod modal;
 pub(crate) mod model_picker;
 pub(crate) mod pack_review;
 pub(crate) mod permission_prompt;
+pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
 pub mod queue_panel;
@@ -325,6 +326,10 @@ pub enum Action {
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
     ChangeModel(String),
+    /// The session's context window cap moved; re-derive its model slot.
+    ReapplyModel,
+    /// A providers.toml model row changed, so every session resolves again.
+    RebuildModel,
     RefreshProvider {
         slug: String,
     },

@@ -828,7 +828,7 @@ impl UnitTable {
             let handle = unit.handle.to_string();
             let event = self.event_of(
                 id,
-                AgentEvent::RunStateChanged {
+                AgentEvent::NativeRunStateChanged {
                     handle,
                     state: "running".to_owned(),
                 },
@@ -993,7 +993,7 @@ impl UnitHub {
         let events = std::mem::take(&mut table.outbox);
         drop(table);
         for envelope in events {
-            if let AgentEvent::RunStateChanged { handle, state } = &envelope.event {
+            if let AgentEvent::NativeRunStateChanged { handle, state } = &envelope.event {
                 self.jot_state(handle, state);
             }
             let _ = self.events.send_envelope(envelope);
@@ -1262,7 +1262,7 @@ impl UnitHub {
         };
         let started_event = table.event_of(
             id,
-            AgentEvent::RunStarted {
+            AgentEvent::NativeRunStarted {
                 handle: handle.to_string(),
                 name: name.to_string(),
                 kind: kind.as_str().to_owned(),
@@ -1364,7 +1364,7 @@ impl UnitHub {
                 notice::agent_settled(&unit.handle, &unit.name, &terminal, spec.timeout_secs)
             }
         });
-        let finished = AgentEvent::RunFinished {
+        let finished = AgentEvent::NativeRunFinished {
             handle: unit.handle.to_string(),
             reason: terminal.reason.as_str().to_owned(),
             detail: terminal.detail.clone(),
@@ -1434,7 +1434,7 @@ impl UnitHub {
         }
         let event = table.event_of(
             id,
-            AgentEvent::RunStateChanged {
+            AgentEvent::NativeRunStateChanged {
                 handle,
                 state: "idle".to_owned(),
             },
@@ -1855,7 +1855,7 @@ impl UnitHub {
             let handle = unit.handle.to_string();
             let event = table.event_of(
                 id,
-                AgentEvent::RunStateChanged {
+                AgentEvent::NativeRunStateChanged {
                     handle,
                     state: "queued".to_owned(),
                 },
@@ -2002,7 +2002,8 @@ impl UnitHub {
         self.jot(maki_storage::runs::JournalRecord::Notice(record));
         inbox.signal();
         if accepted == Accepted::Wake && owner == self.main {
-            self.events.try_send(AgentEvent::RunNotice { wake: true });
+            self.events
+                .try_send(AgentEvent::NativeRunNotice { wake: true });
         }
     }
 
@@ -2657,7 +2658,8 @@ impl UnitHub {
         // that its child reported, and the message waits for the next turn
         // that something else starts.
         if accepted == Accepted::Wake && to == self.main {
-            self.events.try_send(AgentEvent::RunNotice { wake: true });
+            self.events
+                .try_send(AgentEvent::NativeRunNotice { wake: true });
         }
         Ok(())
     }
@@ -2675,7 +2677,7 @@ impl UnitHub {
         let handle = unit.handle.to_string();
         let event = table.event_of(
             id,
-            AgentEvent::RunStateChanged {
+            AgentEvent::NativeRunStateChanged {
                 handle,
                 state: "running".to_owned(),
             },

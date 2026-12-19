@@ -13,7 +13,11 @@ use super::{
     WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
+use maki_config::{PermissionRule, PermissionTarget, RuleOrigin};
+
+const PERMISSION_RULE_GONE_MSG: &str = "Permission rule not found";
 
 impl App {
     /// Entry point for `maki.api.run_command`: splits a command line into the
@@ -102,6 +106,7 @@ impl App {
                 self.flash(msg.into());
                 vec![]
             }
+            "/permissions" => self.open_permissions(),
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
                     Ok(()) => self.flash(
@@ -118,6 +123,7 @@ impl App {
                 }
                 vec![]
             }
+            "/context" => self.cmd_context(&cmd.args),
             "/workflow" => {
                 self.state.workflow = !self.state.workflow;
                 self.flash(
@@ -266,5 +272,192 @@ impl App {
             Err(e) => self.flash(format!("cd: {e}")),
         }
         vec![]
+    }
+
+    fn open_permissions(&mut self) -> Vec<Action> {
+        let (entries, error) = self.permission_entries();
+        let project_read_only = !self.permissions.project_config().is_trusted();
+        self.permissions_picker.open(
+            entries,
+            error,
+            self.background_everywhere(),
+            self.runs_turn(),
+            project_read_only,
+        );
+        vec![]
+    }
+
+    pub(super) fn handle_permissions_action(
+        &mut self,
+        action: PermissionsPickerAction,
+    ) -> Vec<Action> {
+        match action {
+            PermissionsPickerAction::Delete(entry) => self.delete_permission_rule(entry),
+            PermissionsPickerAction::Consumed | PermissionsPickerAction::Close => vec![],
+        }
+    }
+
+    fn delete_permission_rule(&mut self, entry: PermissionEntry) -> Vec<Action> {
+        match entry.layer {
+            RuleLayer::Session => {
+                if self.permissions.remove_session_rule(&entry.rule) {
+                    self.checkpoint_now();
+                    self.refresh_permissions_picker();
+                } else {
+                    self.flash(PERMISSION_RULE_GONE_MSG.into());
+                }
+                vec![]
+            }
+            RuleLayer::Global => {
+                self.remove_saved_permission(&entry.rule, PermissionTarget::Global)
+            }
+            RuleLayer::Project => {
+                let target = PermissionTarget::Project(self.permissions.project_config().clone());
+                self.remove_saved_permission(&entry.rule, target)
+            }
+        }
+    }
+
+    fn remove_saved_permission(
+        &mut self,
+        rule: &PermissionRule,
+        target: PermissionTarget,
+    ) -> Vec<Action> {
+        match maki_config::remove_permission_rule(
+            &rule.tool,
+            rule.scope.as_deref(),
+            rule.effect,
+            &target,
+        ) {
+            Ok(true) => {
+                // An "always" answer saved the rule here *and* for this
+                // session, and the reload hands the session over with its
+                // rules, so the copy has to go with the file entry.
+                self.permissions.remove_session_rule(rule);
+                self.saved_rule_removals.push(rule.clone());
+                self.quit_with(ExitRequest::Reload)
+            }
+            Ok(false) => {
+                self.flash(PERMISSION_RULE_GONE_MSG.into());
+                vec![]
+            }
+            Err(e) => {
+                self.flash(e);
+                vec![]
+            }
+        }
+    }
+
+    fn permission_entries(&self) -> (Vec<PermissionEntry>, Option<String>) {
+        let mut entries: Vec<PermissionEntry> = self
+            .permissions
+            .session_rules_snapshot()
+            .into_iter()
+            .map(|rule| PermissionEntry::new(rule, RuleLayer::Session))
+            .collect();
+        let error = match maki_config::config_rule_views(self.permissions.project_config()) {
+            Ok(views) => {
+                entries.extend(views.into_iter().map(|view| {
+                    let layer = match view.origin {
+                        RuleOrigin::Global => RuleLayer::Global,
+                        RuleOrigin::Project => RuleLayer::Project,
+                    };
+                    PermissionEntry::new(view.rule, layer)
+                }));
+                None
+            }
+            Err(e) => Some(e),
+        };
+        (entries, error)
+    }
+
+    fn refresh_permissions_picker(&mut self) {
+        let (entries, _) = self.permission_entries();
+        self.permissions_picker.replace(entries);
+    }
+
+    /// `/context` shows the window this chat is using. `/context 50000` caps
+    /// this session, and `/context default` (also `auto`, `off`, or `0`) lifts
+    /// that cap. `/context model 256000` writes the row for the focused
+    /// provider and model, and `/context model default` removes it.
+    fn cmd_context(&mut self, args: &str) -> Vec<Action> {
+        let mut parts = args.split_whitespace();
+        let Some(first) = parts.next() else {
+            self.flash(self.context_status());
+            return vec![];
+        };
+        let second = parts.next();
+        if parts.next().is_some() {
+            self.flash(CONTEXT_USAGE.to_string());
+            return vec![];
+        }
+        if first == "model" {
+            return self.cmd_context_model(second);
+        }
+        if second.is_some() {
+            self.flash(CONTEXT_USAGE.to_string());
+            return vec![];
+        }
+        let Some(cap) = context_count(first) else {
+            self.flash(format!("context: {CONTEXT_USAGE}, got {first:?}"));
+            return vec![];
+        };
+        let catalog = self.state.catalog_context_window();
+        self.state.set_context_window(cap);
+        self.flash(match cap {
+            Some(n) if n < catalog => format!("context window: {n} tokens for this session"),
+            Some(n) => format!(
+                "context window: capped at {n}, the model's own {catalog} is no larger, so it applies"
+            ),
+            None => format!("context window restored to {catalog}"),
+        });
+        vec![Action::ReapplyModel]
+    }
+
+    fn cmd_context_model(&mut self, arg: Option<&str>) -> Vec<Action> {
+        let Some(arg) = arg else {
+            self.flash(CONTEXT_USAGE.to_string());
+            return vec![];
+        };
+        let Some(window) = context_count(arg) else {
+            self.flash(format!("context: {CONTEXT_USAGE}, got {arg:?}"));
+            return vec![];
+        };
+        let spec = self.state.model.spec();
+        if let Err(error) = maki_config::providers::set_model_context_window(&spec, window) {
+            self.flash(format!("context: {error}"));
+            return vec![];
+        }
+        self.flash(match window {
+            Some(n) => format!("context window: {n} tokens for {spec}"),
+            None => format!("context window for {spec} follows discovery again"),
+        });
+        vec![Action::RebuildModel]
+    }
+
+    fn context_status(&self) -> String {
+        let effective = self.state.model.context_window;
+        let spec = self.state.model.spec();
+        let catalog = self.state.catalog_context_window();
+        match self.state.context_window {
+            Some(_cap) if effective < catalog => {
+                format!("context window: {effective} tokens for this session ({spec} is {catalog})")
+            }
+            Some(cap) => format!(
+                "context window: {catalog} tokens ({spec}; capped at {cap}, which does not lower it)"
+            ),
+            None => format!("context window: {effective} tokens ({spec})"),
+        }
+    }
+}
+
+const CONTEXT_USAGE: &str =
+    "expected a token count, default, or model and a token count or default";
+
+/// `None` lifts. `Err` is a word this command does not take.
+fn context_count(arg: &str) -> Option<Option<u32>> {
+    match arg {
+        "default" | "auto" | "off" | "0" => Some(None),
+        other => other.parse::<u32>().ok().filter(|n| *n > 0).map(Some),
     }
 }

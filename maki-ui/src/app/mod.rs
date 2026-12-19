@@ -52,6 +52,7 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::runs_picker::{RunsPicker, RunsPickerAction};
@@ -59,7 +60,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
-use crate::components::usage_modal::{UsageFetchState, UsageModal};
+use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -70,9 +71,10 @@ use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
-    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
-    SharedMessages, ToolPart,
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
+    SharedBuf, SharedMessages, ToolPart,
 };
+use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -98,7 +100,7 @@ pub(crate) use crate::agent::QueuedMessage;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
-pub(crate) use mode::{Mode, PlanState, PlanTrigger};
+pub(crate) use mode::{Mode, PlanState};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 #[cfg(test)]
@@ -265,6 +267,7 @@ enum KeyboardOwner {
     /// The picker of the native runs, over every other overlay.
     RunsPicker,
     McpPicker,
+    Permissions,
     /// Nothing above holds the keyboard: the chat input, or the transcript of
     /// a tab with no input. It comes last because the command palette it
     /// answers is drawn under every modal above. Window bindings, global
@@ -589,7 +592,7 @@ pub struct App {
     pub(super) mcp_picker: McpPicker,
     pub(super) runs_picker: RunsPicker,
     pub(super) log_viewer: LogViewer,
-    pub(super) runs: runs::RunsView,
+    pub(super) native_runs: runs::RunsView,
     pub(super) rewind_picker: RewindPicker,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
@@ -600,6 +603,7 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
     pub(super) status_bar: StatusBar,
     pub status: Status,
@@ -617,6 +621,9 @@ pub struct App {
     /// [`Self::prompts`].
     prompts_opened: u64,
     pub(crate) run_id: u64,
+    /// The origin of the run the agent says it is in, which decides the turn
+    /// events plugins hear.
+    pub(super) runs: RunTracker,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -646,7 +653,7 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
-    pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The model picked for this tab while its provider is still building.
     /// Until it lands a run starts on the old one, so the status bar shows
     /// both.
@@ -659,6 +666,10 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
+    /// Rules `/permissions` removed from a permissions file. Every tab kept a
+    /// session copy of each, so the event loop has to clear them from all tabs
+    /// before a reload hands the sessions over.
+    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -753,7 +764,7 @@ impl App {
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             runs_picker: RunsPicker::new(),
             log_viewer: LogViewer::new(),
-            runs: runs::RunsView::default(),
+            native_runs: runs::RunsView::default(),
             rewind_picker: RewindPicker::new(),
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
@@ -764,6 +775,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
+            permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
@@ -776,6 +788,7 @@ impl App {
             answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
+            runs: RunTracker::default(),
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
@@ -800,6 +813,7 @@ impl App {
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
+            saved_rule_removals: Vec::new(),
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -850,22 +864,26 @@ impl App {
     /// Keeps `RunsView` in step with the hub's run events, shells included.
     fn track_run(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::RunStarted {
+            AgentEvent::NativeRunStarted {
                 handle,
                 name,
                 kind,
                 parent,
                 ..
             } => self
-                .runs
+                .native_runs
                 .started(handle, name, kind, parent.as_deref(), "running"),
-            AgentEvent::RunStateChanged { handle, state } => self.runs.set_state(handle, state),
-            AgentEvent::RunFinished { handle, reason, .. } => self.runs.set_state(handle, reason),
+            AgentEvent::NativeRunStateChanged { handle, state } => {
+                self.native_runs.set_state(handle, state)
+            }
+            AgentEvent::NativeRunFinished { handle, reason, .. } => {
+                self.native_runs.set_state(handle, reason)
+            }
             _ => return,
         }
         if self.runs_picker.is_open() {
             let waiting = self.permission_prompt.waiting_runs();
-            self.runs_picker.refresh(self.runs.rows(&waiting));
+            self.runs_picker.refresh(self.native_runs.rows(&waiting));
         }
     }
 
@@ -877,7 +895,7 @@ impl App {
     /// `Some(envelope)` hands the event back to the normal delivery.
     fn native_run_event(&mut self, envelope: Envelope) -> Option<Envelope> {
         let native = match &envelope.event {
-            AgentEvent::RunStarted {
+            AgentEvent::NativeRunStarted {
                 handle,
                 name,
                 kind,
@@ -893,14 +911,18 @@ impl App {
                 depth: *depth,
                 one_shot: *one_shot,
             })),
-            AgentEvent::RunStateChanged { handle, state } => Some(NativeRunEvent::StateChanged {
-                handle: handle.clone(),
-                state: state.clone(),
-            }),
-            AgentEvent::RunFinished { handle, reason, .. } => Some(NativeRunEvent::Finished {
-                handle: handle.clone(),
-                reason: reason.clone(),
-            }),
+            AgentEvent::NativeRunStateChanged { handle, state } => {
+                Some(NativeRunEvent::StateChanged {
+                    handle: handle.clone(),
+                    state: state.clone(),
+                })
+            }
+            AgentEvent::NativeRunFinished { handle, reason, .. } => {
+                Some(NativeRunEvent::Finished {
+                    handle: handle.clone(),
+                    reason: reason.clone(),
+                })
+            }
             AgentEvent::PermissionWithdrawn { id } => Some(NativeRunEvent::PermissionWithdrawn {
                 id: id.clone(),
                 subagent: envelope
@@ -989,7 +1011,7 @@ impl App {
             return vec![];
         }
         if target == "all" {
-            if self.runs.live_handles().is_empty() {
+            if self.native_runs.live_handles().is_empty() {
                 self.flash(NO_LIVE_RUNS.into());
                 return vec![];
             }
@@ -997,7 +1019,7 @@ impl App {
                 target: "all".into(),
             }];
         }
-        match self.runs.find(target) {
+        match self.native_runs.find(target) {
             Some(run) if runs::is_live(&run.state) => vec![Action::StopRuns {
                 target: run.handle.clone(),
             }],
@@ -1178,7 +1200,7 @@ impl App {
     }
 
     fn plan_form_open(&self) -> bool {
-        self.state.mode == Mode::Plan && self.plan_form.is_visible()
+        self.plan_toggle_ready() && self.plan_form.is_visible()
     }
 
     fn plan_form_active(&self) -> bool {
@@ -1254,6 +1276,8 @@ impl App {
             "fast": self.state.fast,
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),
+            "context_window": model.context_window,
+            "context_window_override": self.state.context_window,
         })
     }
 
@@ -1683,6 +1707,7 @@ impl App {
         try_picker!(self.rewind_picker);
         try_picker!(self.model_picker);
         try_picker!(self.file_picker);
+        try_picker!(self.permissions_picker);
         let zone = self.zone_at(row, column)?.zone;
         self.scroll_zone(zone, delta);
         Some(zone)
@@ -1741,9 +1766,9 @@ impl App {
 
     /// The first holder of the keyboard, in [`KeyboardOwner`] order, answers
     /// the key. The plan form passes `<Tab>` on to the next holder. The chat
-    /// answers `<C-t>` on a ready plan, and the keys its command palette takes
-    /// when no other owner holds the keyboard. For every other key this
-    /// returns `None`, leaving it to the rest of [`Self::handle_key`].
+    /// answers `<C-t>` in plan mode between turns, and the keys its command
+    /// palette takes when no other owner holds the keyboard. For every other
+    /// key this returns `None`, leaving it to the rest of [`Self::handle_key`].
     fn dispatch_overlay(
         &mut self,
         key: KeyEvent,
@@ -1939,6 +1964,10 @@ impl App {
                 }
                 McpPickerAction::Close => vec![],
             }),
+            KeyboardOwner::Permissions => {
+                let action = self.permissions_picker.handle_key(key);
+                Some(self.handle_permissions_action(action))
+            }
             KeyboardOwner::Chat => {
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
@@ -2042,7 +2071,7 @@ impl App {
         match cmd.name.as_str() {
             "/runs" => {
                 let waiting = self.permission_prompt.waiting_runs();
-                self.runs_picker.open(self.runs.rows(&waiting));
+                self.runs_picker.open(self.native_runs.rows(&waiting));
                 vec![]
             }
             "/stop" => self.cmd_stop(&cmd.args),
@@ -2050,8 +2079,10 @@ impl App {
         }
     }
 
+    /// While a turn runs the plan can still change under the form, and the
+    /// form would take the keys the user is typing for the agent.
     fn plan_toggle_ready(&self) -> bool {
-        self.state.mode == Mode::Plan && self.state.plan.is_ready()
+        self.state.mode == Mode::Plan && self.status != Status::Streaming
     }
 
     /// [`Self::run_action`] for a default key, which has no one to answer.
@@ -2112,8 +2143,14 @@ impl App {
                 let ready = self.plan_toggle_ready();
                 if ready && self.plan_form.is_visible() {
                     self.plan_form.hide();
-                } else if ready {
-                    self.open_prompt(|app| app.plan_form.toggle());
+                } else if ready && !self.offer_plan_revision() {
+                    // Nothing new on disk, so bring back the form for the plan
+                    // the user already saw.
+                    if self.state.plan.is_ready() {
+                        self.open_prompt(|app| app.plan_form.toggle());
+                    } else {
+                        self.flash(FLASH_NO_PLAN.into());
+                    }
                 }
                 ready
             }
@@ -2186,7 +2223,7 @@ impl App {
     /// 2. [`Self::dispatch_overlay`]: the holder of the keyboard, in
     ///    [`KeyboardOwner`] order, which includes the focused window,
     ///    [`Self::dispatch_focused_window`], and for the chat the `/` command
-    ///    list and `<C-t>` on a ready plan.
+    ///    list and `<C-t>` in plan mode between turns.
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
@@ -2899,6 +2936,7 @@ impl App {
             KeyboardOwner::LoginPicker => &self.login_picker,
             KeyboardOwner::RunsPicker => &self.runs_picker,
             KeyboardOwner::McpPicker => &self.mcp_picker,
+            KeyboardOwner::Permissions => &self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2924,6 +2962,7 @@ impl App {
             KeyboardOwner::LoginPicker => &mut self.login_picker,
             KeyboardOwner::RunsPicker => &mut self.runs_picker,
             KeyboardOwner::McpPicker => &mut self.mcp_picker,
+            KeyboardOwner::Permissions => &mut self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2959,7 +2998,7 @@ impl App {
         if self.pack_review.is_open() {
             return Some(Attention::PackReview);
         }
-        if self.status != Status::Streaming && self.plan_form_open() {
+        if self.plan_form_open() {
             return Some(Attention::PlanReady);
         }
         self.float_mgr.needs_input().then_some(Attention::Question)
@@ -3171,6 +3210,7 @@ impl App {
             KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),
             KeyboardOwner::McpPicker => self.mcp_picker.handle_paste(text),
             KeyboardOwner::RunsPicker => self.runs_picker.handle_paste(text),
+            KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
                 if !self.dispatch_on_screen_windows(&pressed, turn)
@@ -3193,7 +3233,7 @@ fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
 
 /// A native background run's tab, keyed by its `ag-` handle. It outlives the
 /// turn, so cancelling or ending a turn leaves it alone; only its own
-/// `RunFinished` closes it.
+/// `NativeRunFinished` closes it.
 fn is_native_run(chat: &Chat) -> bool {
     chat.task_id().is_some_and(|id| is_run_handle(id))
 }

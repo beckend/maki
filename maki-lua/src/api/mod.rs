@@ -3,6 +3,7 @@ pub(crate) mod agent;
 pub(crate) mod r#async;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
+pub(crate) mod card;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
@@ -98,7 +99,10 @@ pub(crate) fn create_maki_global(
         fs::create_fs_table(lua, permissions, Arc::clone(&plugin))?,
     )?;
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
-    maki.set("treesitter", treesitter::create_treesitter_table(lua)?)?;
+    maki.set(
+        "treesitter",
+        treesitter::create_treesitter_table(lua, permissions)?,
+    )?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;
     maki.set("image", image::create_image_table(lua)?)?;

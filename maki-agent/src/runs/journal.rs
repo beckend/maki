@@ -4,7 +4,9 @@
 //! Records are queued to the storage writer thread with a non-blocking send,
 //! so they are safe to emit under the hub lock. Nothing here awaits.
 
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_storage::id::MakiId;
@@ -17,7 +19,12 @@ use serde_json::{Value, json};
 
 use super::inbox::InboxItem;
 use super::notice::{NoticeInfo, NoticeKind};
-use super::*;
+use super::shell;
+use super::{
+    AgentSpec, DEFAULT_AGENT_TIMEOUT_SECS, DoneReason, NoticePolicy, PendingNotice, RunKind,
+    ShellSpec, Terminal, Unit, UnitHandle, UnitHub, UnitId, UnitKind, UnitName, UnitResult,
+    UnitState,
+};
 
 /// What [`UnitHub::reconcile`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -598,8 +605,10 @@ mod tests {
     use maki_storage::runs::{JournalError, JournalOptions};
     use tokio::sync::mpsc::unbounded_channel;
 
+    use super::super::{ManualClock, Scope, ShellOptions, SpawnRequest, UnitLimits, UnitView};
     use super::*;
     use crate::runs::inbox::{DeliveryKind, MessageId};
+    use crate::{Envelope, EventSender};
 
     fn hub_with(dir: &std::path::Path) -> Arc<UnitHub> {
         let (tx, _rx) = unbounded_channel::<Envelope>();
@@ -1040,11 +1049,15 @@ mod tests {
 mod session_tests {
     use tokio::sync::mpsc::unbounded_channel;
 
+    use super::super::start_session_in;
     use super::*;
+    use crate::{Envelope, EventSender};
 
     fn events() -> EventSender {
         let (tx, rx) = unbounded_channel::<Envelope>();
-        std::mem::forget(rx);
+        // The receiver is never read, and it is never dropped: the channel stays
+        // open, so a send to it never fails.
+        let _rx = std::mem::ManuallyDrop::new(rx);
         EventSender::new(tx, 0)
     }
 

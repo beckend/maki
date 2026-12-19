@@ -303,10 +303,11 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///   trigger time.
 /// - `"CompactionDone"`: `data.context_size_before`,
 ///   `data.context_size_after`, `data.context_window`, and `data.summary`,
-///   the text that replaced the history.
-/// - `"PlanReady"`: `data.path`, the absolute path of the plan file the
-///   agent just wrote. Fires once per draft. Plan state is per session, so
-///   pass `data.session_id` to `maki.plan.read`.
+///   the text that replaced the history. `data.plugin` is the plugin whose
+///   `agent.compact` layer wrote the summary, and is absent when maki wrote it.
+/// - `"PlanReady"`: `data.path`, the absolute path of the plan shown for
+///   review. Fires each time the user is shown a changed plan. Plan state is
+///   per session, so pass `data.session_id` to `maki.plan.read`.
 /// - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
 ///   first focus at startup.
 /// - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
@@ -382,13 +383,16 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// under its own names arrive as fired.
 ///
 /// A subagent's run fires only `"TurnComplete"`, never tool or other turn
-/// events. `"TurnEnd"` fires once per turn of the main session. A manual
-/// `/compact` fires no `"TurnEnd"`.
+/// events. In the main session, `"TurnEnd"` fires once per turn, and
+/// `"TurnStart"` fires as each turn starts, after the `"TurnEnd"` of the turn
+/// before. A turn woken by background work has an empty `data.text`.
 ///
-/// Drivers are not all caught up. `"TurnStart"` and `"PlanReady"` come from
-/// `maki-ui` only. `maki-acp` runs the agent on its own loop and does not
-/// call the dispatcher yet, so plugins loaded under ACP receive no turn
-/// events. Everything else fires under `maki -p` and sdk mode as well.
+/// A compaction started by `/compact` or `maki.session.request_compact` is
+/// not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
+/// `"CompactionDone"` reports it when it finishes.
+///
+/// `"PlanReady"` fires only in the TUI. Under ACP, plugins get no turn
+/// events yet, because `maki-acp` runs the agent on its own loop.
 ///
 /// `"SessionEnd"` is the teardown signal: it fires first so handlers can
 /// still inspect or stop the session's jobs, then session-owned jobs are

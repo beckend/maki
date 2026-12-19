@@ -4,16 +4,16 @@
   },
   "script": [
     {
-      "status": 401,
+      "body": "{\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}",
       "headers": {
         "content-type": "application/json"
       },
-      "body": "{\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"
+      "status": 401
     }
   ],
   "expected": {
     "outcome": {
-      "error": "Api { status: 401, retry_after: None, overflow: None, quota_exhausted: false, auth_error: true, thinking_unbound: false }",
+      "error": "Api { status: 401, retry_after: None, overflow: None, quota_exhausted: false, auth_error: true, thinking_unbound: false, retry_refused: false }",
       "message": "API error (401): {\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"
     },
     "requests": [
@@ -27,7 +27,7 @@
           "user-agent": "<volatile>"
         },
         "method": "GET",
-        "path": "/v1/model/info"
+        "path": "/v1/models"
       }
     ]
   }

@@ -1,6 +1,6 @@
 //! What the user sees of native runs outside their tabs: the `/runs` rows and
-//! the status line segment. Fed by `RunStarted`, `RunStateChanged` and
-//! `RunFinished`, so shell runs (which have no tab) are covered too.
+//! the status line segment. Fed by `NativeRunStarted`, `NativeRunStateChanged` and
+//! `NativeRunFinished`, so shell runs (which have no tab) are covered too.
 
 use std::time::Instant;
 

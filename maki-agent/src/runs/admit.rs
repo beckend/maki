@@ -185,7 +185,9 @@ mod tests {
 
     fn hub_with(limits: UnitLimits) -> Arc<UnitHub> {
         let (tx, rx) = unbounded_channel::<Envelope>();
-        std::mem::forget(rx);
+        // The receiver is never read, and it is never dropped: the channel stays
+        // open, so a send to it never fails.
+        let _rx = std::mem::ManuallyDrop::new(rx);
         UnitHub::new(
             limits,
             EventSender::new(tx, 0),
@@ -499,7 +501,9 @@ mod tests {
     #[tokio::test]
     async fn spawn_limit_manual_clock() {
         let (tx, rx) = unbounded_channel::<Envelope>();
-        std::mem::forget(rx);
+        // The receiver is never read, and it is never dropped: the channel stays
+        // open, so a send to it never fails.
+        let _rx = std::mem::ManuallyDrop::new(rx);
         let clock = Arc::new(ManualClock::default());
         let hub = UnitHub::new(
             UnitLimits {
@@ -618,7 +622,9 @@ mod tests {
         for seed in 1..=1000u64 {
             {
                 let (tx, rx) = unbounded_channel::<Envelope>();
-                std::mem::forget(rx);
+                // The receiver is never read, and it is never dropped: the channel stays
+                // open, so a send to it never fails.
+                let _rx = std::mem::ManuallyDrop::new(rx);
                 let clock = Arc::new(ManualClock::default());
                 let hub = UnitHub::new(
                     UnitLimits {

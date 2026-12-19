@@ -230,6 +230,7 @@ impl App {
             plan_written: state.plan.is_ready(),
             session_rules: rules_to_stored(&self.permissions.session_rules_snapshot()),
             context_size: state.context_size,
+            context_window: state.context_window,
             input_draft_writers: stored_writers(writers).filter(|_| has_draft),
             input_draft: has_draft.then_some(draft),
             queued_messages: if self.recoverable_queue.is_empty() {
@@ -338,7 +339,7 @@ impl App {
         self.chat_index.clear();
         self.deleted_tasks.clear();
         if !runs_stay {
-            self.runs.clear();
+            self.native_runs.clear();
         }
         self.status = Status::Idle;
         self.clear_exit_request();
@@ -428,11 +429,12 @@ impl App {
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
                 thinking: thinking.into(),
                 fast: sa.fast,
+                ..Default::default()
             });
             chat.load_messages(display);
             match sa.run {
                 Some(mut run) => {
-                    self.runs.restored(&run);
+                    self.native_runs.restored(&run);
                     if super::runs::is_live(&run.state) {
                         run.state = super::runs::LOST.to_owned();
                     }
@@ -604,6 +606,7 @@ impl App {
             plan_written: false,
             session_rules: Vec::new(),
             context_size: 0,
+            context_window: None,
             input_draft: None,
             input_draft_writers: None,
             queued_messages: Vec::new(),

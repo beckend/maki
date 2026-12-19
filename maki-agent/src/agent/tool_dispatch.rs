@@ -15,6 +15,7 @@ use tracing::{debug, error, warn};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
+use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
@@ -497,10 +498,11 @@ impl<'a> Hook<'a> {
             receipt,
             ..self.call(HookStage::Output, &done.id, Some(input))
         };
-        let (rewritten, is_error) = match self
+        let verdict = self
             .fire(HookStage::Output, call, value, Verdict::Unchanged)
-            .await
-        {
+            .await;
+        let denied = matches!(verdict, Verdict::Denied(_));
+        let (rewritten, is_error) = match verdict {
             Verdict::Unchanged | Verdict::Ask { .. } => return,
             // Nothing left to stop, so the reason becomes what the model reads.
             Verdict::Denied(reason) => (reason, true),
@@ -524,6 +526,9 @@ impl<'a> Hook<'a> {
         };
         *text = rewritten;
         done.is_error = is_error;
+        if denied {
+            Arc::make_mut(&mut done.output).drop_images();
+        }
         debug!(tool = %self.tool, "output hook rewrote the output");
     }
 
@@ -1339,14 +1344,21 @@ async fn execute_mcp_tool(
 
     // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
-    let (text, is_error) = match mcp.call_tool(&tool, input).await {
-        Ok(text) => (text, false),
-        Err(e) => (e.to_string(), true),
+    let (reply, is_error) = match mcp.call_tool(&tool, input).await {
+        Ok(reply) => (reply, false),
+        Err(e) => (
+            ToolReply {
+                text: e.to_string(),
+                images: Vec::new(),
+            },
+            true,
+        ),
     };
     done(
         TextOutput {
             loaded_tools,
-            ..text.into()
+            images: reply.images,
+            ..reply.text.into()
         },
         is_error,
     )
@@ -1358,7 +1370,6 @@ pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
     recent_calls: &mut RecentCalls,
     history: &mut super::history::History,
-    event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<bool, AgentError> {
     let tool_uses: Vec<(String, String, Value, Option<String>)> = response
@@ -1436,7 +1447,8 @@ pub(super) async fn process_tool_calls(
     }
 
     for err in &immediate_errors {
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        ctx.event_tx
+            .try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
     let mut ids = Vec::with_capacity(runnable.len());
@@ -1480,7 +1492,7 @@ pub(super) async fn process_tool_calls(
     all_results.extend(immediate_errors);
     let result_ids: Vec<String> = all_results.iter().map(|r| r.id.clone()).collect();
     let tool_msg = crate::types::tool_results(all_results);
-    let submitted = event_tx.send(AgentEvent::ToolResultsSubmitted {
+    let submitted = ctx.event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     });
     if let Some(runs) = &ctx.runs {
@@ -1583,7 +1595,9 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
-    use maki_providers::{ContentBlock, Message, Role, StreamResponse};
+    use maki_providers::{
+        ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
+    };
     use maki_storage::id::MakiId;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
@@ -1645,6 +1659,8 @@ mod tests {
     const HOOK_DIFF_COMMAND: &str = "apply";
     const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
     const HOOK_DIFF_SUMMARY: &str = "1 file changed";
+    const HOOK_SHOT_COMMAND: &str = "screenshot";
+    const HOOK_SHOT_PIXELS: &str = "aGVsbG8=";
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
     const TEST_PLUGIN_SOURCE: &str = "lua:test";
     const START_PROBE_NAME: &str = "start_probe";
@@ -1845,6 +1861,15 @@ mod tests {
                 after: String::new(),
                 summary: HOOK_DIFF_SUMMARY.to_owned(),
             };
+        }
+        if command == HOOK_SHOT_COMMAND {
+            return ToolOutput::Plain(TextOutput {
+                images: vec![ImageSource::new(
+                    ImageMediaType::Png,
+                    HOOK_SHOT_PIXELS.into(),
+                )],
+                ..ran(command).into()
+            });
         }
         ToolOutput::Plain(ran(command).into())
     }
@@ -2336,6 +2361,20 @@ mod tests {
 
         assert_eq!(done.is_error, is_error);
         assert_eq!(done.output.as_text(), expected);
+    }
+
+    #[test_case(replace_the_output, 1 ; "a_replacement_keeps_them")]
+    #[test_case(deny_the_output,    0 ; "a_denial_drops_them")]
+    #[tokio::test]
+    async fn the_output_stage_runs_on_text_beside_images(
+        answer: fn(HookStage, &Value) -> Verdict,
+        images: usize,
+    ) {
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_SHOT_COMMAND)).await;
+
+        assert!(hook.at(HookStage::Output).is_some());
+        assert_eq!(done.output.images().len(), images);
     }
 
     /// An output the UI renders from fields carries no prose to lend, and
@@ -3656,7 +3695,6 @@ mod tests {
             probe_turn(ids),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3698,7 +3736,6 @@ mod tests {
             malformed_response(),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3723,20 +3760,14 @@ mod tests {
     async fn repeated_malformed_arguments_trip_the_doom_loop() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
         let mut recent_calls = RecentCalls::new();
         let mut history = History::new(Vec::new());
 
         for attempt in 1..=DOOM_LOOP_THRESHOLD {
-            process_tool_calls(
-                malformed_response(),
-                &mut recent_calls,
-                &mut history,
-                &event_tx,
-                &ctx,
-            )
-            .await
-            .unwrap();
+            process_tool_calls(malformed_response(), &mut recent_calls, &mut history, &ctx)
+                .await
+                .unwrap();
             let text = iter::from_fn(|| rx.try_recv().ok())
                 .find_map(|env| match env.event {
                     AgentEvent::ToolDone(done) => Some(done.output.as_text()),
@@ -3801,7 +3832,6 @@ mod tests {
             probe_turn(&[SLOW_ID, PANICKING_ID, FAST_ID]),
             &mut RecentCalls::new(),
             &mut history,
-            &event_tx,
             &ctx,
         )
         .await

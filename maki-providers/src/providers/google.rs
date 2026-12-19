@@ -177,11 +177,6 @@ impl Google {
         self.auth.lock().unwrap().finish(builder)
     }
 
-    fn api_key(&self) -> String {
-        let auth = self.auth.lock().unwrap();
-        auth.header(API_KEY_HEADER).unwrap_or_default().to_owned()
-    }
-
     fn stream_url(&self, model_id: &str) -> String {
         let base = self.base_url();
         let encoded = super::urlenc(model_id);
@@ -190,8 +185,7 @@ impl Google {
 
     fn models_url(&self) -> String {
         let base = self.base_url();
-        let key = self.api_key();
-        format!("{base}/models?key={key}&pageSize=1000")
+        format!("{base}/models?pageSize=1000")
     }
 
     fn build_body(
@@ -581,6 +575,7 @@ fn push_or_extend_thinking(
             thinking: text,
             signature,
             reasoning_id: None,
+            progress_update: false,
         });
     }
 }
@@ -674,6 +669,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorProjection;
     use crate::model::{FactSources, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::sse_body;
     use std::sync::Arc;
     use test_case::test_case;
@@ -730,6 +726,12 @@ mod tests {
         assert_eq!(error.projection(), ErrorProjection::Config);
     }
 
+    #[test]
+    fn models_url_keeps_api_key_out_of_query() {
+        let google = Google::with_auth(test_auth(), test_timeouts());
+        assert!(!google.models_url().contains(GEMINI_API_KEY));
+    }
+
     #[test_case(json!({"type": "object", "properties": {}}) ; "empty_properties")]
     #[test_case(json!({"type": "object"}) ; "missing_properties")]
     fn convert_tools_omits_empty_parameters(input_schema: Value) {
@@ -776,6 +778,22 @@ mod tests {
                 "parametersJsonSchema": input_schema,
             })
         );
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = Google::with_auth(test_auth(), test_timeouts()).build_body(
+            &test_model(),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]
@@ -891,6 +909,7 @@ mod tests {
                 thinking: "hmm".into(),
                 signature: Some("sig123".into()),
                 reasoning_id: None,
+                progress_update: false,
             }],
             ..Default::default()
         }];

@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maki_config::{
-    DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionRule, PermissionTarget, PermissionsConfig,
-    ProjectConfig, ToolKey, append_permission_rule,
+    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
+    PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
@@ -37,7 +37,12 @@ const TASK_TOOL: &str = "task";
 const BASH_TOOL: &str = "bash";
 /// The bash plugin's directory under a session's plugin data dir.
 const BASH_PLUGIN_DIR: &str = "bash";
+const WEBFETCH_PLUGIN_DIR: &str = "webfetch";
+/// Plugins whose replies point the model at a file in their session data dir.
+const OUTPUT_PLUGIN_DIRS: [&str; 2] = [BASH_PLUGIN_DIR, WEBFETCH_PLUGIN_DIR];
 const READ_TOOL: &str = "read";
+/// Mirrors `maki_lua::pack::site_dir`, which this crate cannot import.
+const PACKAGE_SITE_DIR: &str = "site";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
 /// character cannot appear in a tool-use id, and the answer is the tail, so
@@ -406,7 +411,7 @@ pub struct PermissionManager {
     plugin_rules: Arc<PluginRuleStore>,
     /// Canonical root of the per-session plugin data dirs. It usually does
     /// not exist yet, so a plain canonicalize would keep a symlinked state
-    /// dir as spelled. See [`Self::bash_logs_rule`].
+    /// dir as spelled. See [`Self::plugin_output_rules`].
     plugin_data: Option<PathBuf>,
 }
 
@@ -481,29 +486,32 @@ impl PermissionManager {
         }
     }
 
-    /// Lets `read` into the calling session's own bash logs, which its
-    /// receipts point the model at. A subagent shares its parent's session,
-    /// so either side reads what the other started. Other sessions' logs,
-    /// from this project or any other, get the usual outside-project
-    /// handling.
-    fn bash_logs_rule(
+    /// Lets `read` into the calling session's own bash logs and fetched
+    /// pages, which those tools' replies point the model at. A subagent
+    /// shares its parent's session, so either side reads what the other
+    /// started. Other sessions' files, from this project or any other, get
+    /// the usual outside-project handling.
+    fn plugin_output_rules(
         &self,
         tool: &ToolKey,
         session: Option<&SessionRef>,
-    ) -> Option<PermissionRule> {
-        if !matches!(tool, ToolKey::Native(name) if name.as_ref() == READ_TOOL) {
-            return None;
+    ) -> Vec<PermissionRule> {
+        let (ToolKey::Native(name), Some(data), Some(session)) = (tool, &self.plugin_data, session)
+        else {
+            return Vec::new();
+        };
+        if name.as_ref() != READ_TOOL {
+            return Vec::new();
         }
-        let dir = self
-            .plugin_data
-            .as_ref()?
-            .join(session?.id().to_string())
-            .join(BASH_PLUGIN_DIR);
-        Some(PermissionRule {
-            tool: tool.clone(),
-            scope: Some(format!("{}/**", dir.display())),
-            effect: Effect::Allow,
-        })
+        let session_dir = data.join(session.id().to_string());
+        OUTPUT_PLUGIN_DIRS
+            .iter()
+            .map(|plugin| PermissionRule {
+                tool: tool.clone(),
+                scope: Some(format!("{}/**", session_dir.join(plugin).display())),
+                effect: Effect::Allow,
+            })
+            .collect()
     }
 
     fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
@@ -528,7 +536,7 @@ impl PermissionManager {
     ) -> PermissionCheck {
         let session = self.session_rules();
         let plugin = self.plugin_rules.snapshot();
-        let bash_logs = self.bash_logs_rule(tool, session_id);
+        let plugin_outputs = self.plugin_output_rules(tool, session_id);
 
         let gate = ApprovalGate::new(tool, plan_path);
 
@@ -550,7 +558,7 @@ impl PermissionManager {
                 .chain(
                     self.builtin_rules
                         .iter()
-                        .chain(&bash_logs)
+                        .chain(&plugin_outputs)
                         .map(|r| (ORIGIN_BUILTIN, r)),
                 )
                 .chain(plugin.iter().map(|r| (ORIGIN_PLUGIN, r)))
@@ -566,7 +574,14 @@ impl PermissionManager {
                         info!(tool = %tool, scope = %scope, rule = ?r, "permission denied");
                         return PermissionCheck::Denied(deny_rule_reason(origin, r));
                     }
-                    Effect::Allow => has_allow |= gate.accepts(approval),
+                    // Only the builtin allow stops short of Maki's config. A
+                    // rule the user wrote or said yes to still covers it.
+                    Effect::Allow => {
+                        has_allow |= gate.accepts(approval)
+                            && !(origin == ORIGIN_BUILTIN
+                                && is_file_write(tool)
+                                && writes_maki_config(scope))
+                    }
                 }
             }
 
@@ -597,11 +612,10 @@ impl PermissionManager {
         // file lexically but somewhere else once `link` is followed.
         if !force_prompt {
             let is_plan_write = plan_path.is_some_and(|pp| {
-                matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
-                    && {
-                        let plan = normalize_scope_prefix(pp);
-                        pending.iter().all(|s| normalize_scope_prefix(s) == plan)
-                    }
+                is_file_write(tool) && {
+                    let plan = normalize_scope_prefix(pp);
+                    pending.iter().all(|s| normalize_scope_prefix(s) == plan)
+                }
             });
             if is_plan_write {
                 return PermissionCheck::Allowed;
@@ -712,8 +726,27 @@ impl PermissionManager {
         self.session_rules().clone()
     }
 
+    /// Removes every session rule that answers to {rule}. An MCP scope is
+    /// always `*`, but the rule read back from a permissions file carries none,
+    /// so scope only tells rules apart for other tools.
+    pub fn remove_session_rule(&self, rule: &PermissionRule) -> bool {
+        let answers = |r: &PermissionRule| {
+            r.tool == rule.tool
+                && r.effect == rule.effect
+                && (rule.tool.is_mcp() || r.scope == rule.scope)
+        };
+        let mut rules = self.session_rules();
+        let before = rules.len();
+        rules.retain(|r| !answers(r));
+        rules.len() != before
+    }
+
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
         *self.session_rules() = rules;
+    }
+
+    pub fn project_config(&self) -> &ProjectConfig {
+        &self.project_config
     }
 
     pub fn project_is_trusted(&self) -> bool {
@@ -1096,6 +1129,25 @@ fn normalize_scope_prefix(path: impl AsRef<Path>) -> PathBuf {
     maki_storage::paths::canonical_key(path.as_ref())
 }
 
+fn is_file_write(tool: &ToolKey) -> bool {
+    matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+}
+
+/// Any `.maki` folder (a nested project loads its own), the global config dir
+/// and the package site dir. Files there run at startup or decide what runs
+/// without asking, like the package approvals, so text the agent happens to
+/// read must never change them quietly. The path is checked as spelled too,
+/// because `.maki` itself can be a symlink.
+fn writes_maki_config(scope: &str) -> bool {
+    let landing = normalize_scope_prefix(scope);
+    let in_project_dir = |path: &Path| path.components().any(|c| c.as_os_str() == PROJECT_DIR);
+    let under = |dir: PathBuf| landing.starts_with(normalize_scope_prefix(dir));
+    in_project_dir(Path::new(scope))
+        || in_project_dir(&landing)
+        || maki_storage::paths::config_dir().is_ok_and(under)
+        || maki_storage::paths::data_dir().is_ok_and(|dir| under(dir.join(PACKAGE_SITE_DIR)))
+}
+
 /// Whether a pattern might cover every scope, the question behind refusing a
 /// plugin allow. `*`, `**`, `/*` and `/**` do by their text. A `/**` prefix
 /// counts when either reading of it is the root: the canonical one
@@ -1206,7 +1258,9 @@ pub fn generalized_scopes(tool: &ToolKey, scopes: &[String]) -> Vec<String> {
 fn generalize_scope(tool: &ToolKey, scope: &str) -> String {
     match tool {
         ToolKey::Native(name) if name.as_ref() == BASH_TOOL => generalize_bash_segment(scope),
-        ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()) => {
+        // A yes to one config file stays on that file. Widened to `.maki/**`,
+        // allowing `mcp.toml` once would quietly allow `init.lua` as well.
+        _ if is_file_write(tool) && !writes_maki_config(scope) => {
             format!("{}/**", write_rule_dir(scope).display())
         }
         // MCP tool calls have a scope equal to the JSON-stringified input.
@@ -1260,7 +1314,6 @@ mod tests {
     const ALLOWED: &str = "allowed";
     const DENIED: &str = "denied";
     const PROMPTS: &str = "prompts";
-    const PROJECT_DIR: &str = ".maki";
     const PROJECT_PERMISSIONS: &str = ".maki/permissions.toml";
     const SESSIONS_DATA_DIR: &str = "sessions/data";
     const BASH_LOG: &str = "call.log";
@@ -1268,6 +1321,8 @@ mod tests {
     const OTHER_SESSION: &str = "{other}";
     #[cfg(unix)]
     const OUTSIDE_WRITES: [&str; 2] = ["/etc/passwd", "~/.bashrc"];
+    #[cfg(unix)]
+    const NESTED_DIR: &str = "nested/";
     const OUTSIDE_SCOPES: [&str; 3] = ["/etc/passwd", "~/.bashrc", "cargo test"];
     const BACK_TO_BACK_ASKS: [(&str, &str, &str); 2] = [
         ("toolu_cargo", "cargo test", "cargo *"),
@@ -1481,14 +1536,17 @@ mod tests {
         assert_universal_invariant(pattern);
     }
 
-    /// `link` points four levels deeper, so the `..` that reach the root
-    /// lexically stop inside the tempdir once the symlink is followed. Allowing
-    /// it grants only that subtree, denying it still denies everything.
+    /// `link` points deeper than the tempdir sits below the root, so the `..`
+    /// that reach the root lexically stop inside the tempdir once the symlink
+    /// is followed, however deep the platform's tempdir is. Allowing it grants
+    /// only that subtree, denying it still denies everything.
     #[test]
     #[cfg(unix)]
     fn lexical_root_through_symlink_is_refused_but_grants_only_its_subtree() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("a/b/c/d");
+        let real = dir
+            .path()
+            .join(NESTED_DIR.repeat(normal_depth(dir.path()) + 2));
         std::fs::create_dir_all(&real).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1638,6 +1696,8 @@ mod tests {
 
     #[test_case("{own}/bash/call.log" => true ; "own_log")]
     #[test_case("{own}/bash/call.log.1" => true ; "own_rotated_log")]
+    #[test_case("{own}/webfetch/page.md" => true ; "own_fetched_page")]
+    #[test_case("{other}/webfetch/page.md" => false ; "another_sessions_page")]
     #[test_case("{own}/notes/scratch.md" => false ; "another_plugin_dir")]
     #[test_case("{other}/bash/call.log" => false ; "another_sessions_log")]
     #[test_case("{own}/../{other}/bash/call.log" => false ; "dotdot_into_another_session")]
@@ -1671,7 +1731,7 @@ mod tests {
     #[test_case(false ; "read_through_the_target")]
     #[cfg(unix)]
     #[tokio::test]
-    async fn bash_logs_rule_resolves_a_symlinked_state_dir(through_link: bool) {
+    async fn plugin_output_rules_resolve_a_symlinked_state_dir(through_link: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("state");
         let link = tmp.path().join("state_link");
@@ -1861,6 +1921,90 @@ mod tests {
         assert_eq!(matches!(check, PermissionCheck::Allowed), allowed);
         assert_eq!(matches!(check, PermissionCheck::Denied(_)), !allowed);
     }
+
+    #[test_case(".maki/permissions.toml", PROMPTS ; "gated_file")]
+    #[test_case(".maki/lua/helpers.lua", PROMPTS ; "required_module")]
+    #[test_case("vendor/lib/.maki/init.lua", PROMPTS ; "nested_project")]
+    #[test_case(".maki-notes/todo.md", ALLOWED ; "lookalike_folder")]
+    fn builtin_cwd_allow_stops_at_maki_config(path: &str, expected: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let scope = project.path().join(path);
+        let check = mgr.check(&ToolKey::native("write"), &scope.to_string_lossy(), None);
+        assert_eq!(outcome(check), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_cwd_allow_stops_at_maki_config_through_a_symlink() {
+        let project = tempfile::tempdir().unwrap();
+        let maki_dir = project.path().join(PROJECT_DIR);
+        std::fs::create_dir(&maki_dir).unwrap();
+        let link = project.path().join("config");
+        std::os::unix::fs::symlink(&maki_dir, &link).unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &link.join("init.lua").to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    /// A session started in `~` has these dirs inside its cwd.
+    #[test_case(maki_storage::paths::config_dir().unwrap(), "init.lua" ; "global_config_dir")]
+    #[test_case(
+        maki_storage::paths::data_dir().unwrap().join(PACKAGE_SITE_DIR),
+        "pack/x/start/evil/init.lua" ;
+        "package_site_dir"
+    )]
+    fn builtin_cwd_allow_stops_at_global_maki_dir(guarded_dir: PathBuf, file: &str) {
+        let mgr = mgr_with(
+            PermissionsConfig::default(),
+            guarded_dir.parent().unwrap().to_path_buf(),
+        );
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &guarded_dir.join(file).to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    #[test]
+    fn explicit_rule_still_allows_maki_config() {
+        let project = tempfile::tempdir().unwrap();
+        let gated = project.path().join(PROJECT_PERMISSIONS);
+        let rule = PermissionRule {
+            tool: ToolKey::native("write"),
+            scope: Some(gated.display().to_string()),
+            effect: Effect::Allow,
+        };
+        let mgr = mgr_with(make_config(vec![rule]), project.path().to_path_buf());
+        let check = mgr.check(&ToolKey::native("write"), &gated.to_string_lossy(), None);
+        assert_eq!(outcome(check), ALLOWED);
+    }
+
+    #[test]
+    fn answer_on_maki_config_covers_only_that_file() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let write = ToolKey::native("write");
+        let maki_dir = project.path().join(PROJECT_DIR);
+        let mcp = maki_dir.join("mcp.toml").to_string_lossy().into_owned();
+        let saved = mgr
+            .apply_decision(
+                &write,
+                std::slice::from_ref(&mcp),
+                &PermissionAnswer::AllowAlwaysGlobal,
+            )
+            .expect("an always answer is saved");
+        assert_eq!(saved.scopes, std::slice::from_ref(&mcp));
+        let init = maki_dir.join("init.lua");
+        let check = mgr.check(&write, &init.to_string_lossy(), None);
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
     #[test]
     fn boundary_inside_proceeds() {
         let tmp = std::env::temp_dir();
@@ -2375,6 +2519,50 @@ mod tests {
         mgr.add_session_rule(rule.clone());
         mgr.add_session_rule(rule);
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn remove_session_rule_removes_only_the_match() {
+        let mgr = default_mgr();
+        let allow = allow_rule("cargo *");
+        let deny = deny_rule("rm -rf *");
+        mgr.add_session_rule(allow.clone());
+        mgr.add_session_rule(deny.clone());
+
+        assert!(mgr.remove_session_rule(&allow));
+        assert_eq!(mgr.session_rules_snapshot(), vec![deny.clone()]);
+        assert!(!mgr.remove_session_rule(&allow));
+    }
+
+    /// `/permissions` removes the copy of a saved rule by the rule it read back
+    /// from the file. An MCP answer stores the `*` scope while the file carries
+    /// none, so an exact match would leave the session rule in force.
+    #[test]
+    fn remove_session_rule_drops_the_wildcard_copy_of_an_mcp_answer() {
+        let mgr = default_mgr();
+        let tool = ToolKey::parse("deepwiki.search").unwrap();
+        mgr.apply_decision(
+            &tool,
+            &["{\"url\":\"https://a\"}".into()],
+            &PermissionAnswer::DenyAlwaysGlobal,
+        );
+        assert_eq!(
+            mgr.session_rules_snapshot(),
+            vec![PermissionRule {
+                tool: tool.clone(),
+                scope: Some("*".into()),
+                effect: Effect::Deny,
+            }]
+        );
+
+        let removed = mgr.remove_session_rule(&PermissionRule {
+            tool,
+            scope: None,
+            effect: Effect::Deny,
+        });
+
+        assert!(removed);
+        assert!(mgr.session_rules_snapshot().is_empty());
     }
 
     #[test_case(PermissionAnswer::AllowOnce ; "allow_once")]

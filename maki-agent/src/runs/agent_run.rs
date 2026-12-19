@@ -3,6 +3,7 @@
 //! the tests wait on hub state.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -346,7 +347,7 @@ pub(super) async fn finished_order(rig: &Rig) -> Vec<String> {
     drain_events(&mut events)
         .into_iter()
         .filter_map(|e| match e.event {
-            AgentEvent::RunFinished { handle, .. } => Some(handle),
+            AgentEvent::NativeRunFinished { handle, .. } => Some(handle),
             _ => None,
         })
         .collect()
@@ -1062,7 +1063,7 @@ mod inbox {
         let mut events = rig.events.lock().await;
         let woke = drain_events(&mut events)
             .into_iter()
-            .any(|e| matches!(e.event, crate::AgentEvent::RunNotice { wake: true }));
+            .any(|e| matches!(e.event, crate::AgentEvent::NativeRunNotice { wake: true }));
         assert!(woke, "the parent's turn is started by the report");
     }
 }
@@ -3363,25 +3364,26 @@ mod chaos {
     const WATCHDOG: Duration = Duration::from_secs(180);
 
     struct Chaos {
-        state: Mutex<u64>,
+        state: AtomicU64,
         requests: Mutex<usize>,
     }
 
     impl Chaos {
         fn new(seed: u64) -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+                state: AtomicU64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
                 requests: Mutex::new(0),
             })
         }
     }
 
-    fn next(state: &Mutex<u64>) -> u64 {
-        let mut s = state.lock().unwrap();
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        *s
+    fn next(state: &AtomicU64) -> u64 {
+        let mut s = state.load(Ordering::Relaxed);
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        state.store(s, Ordering::Relaxed);
+        s
     }
 
     impl Provider for Chaos {
@@ -3515,7 +3517,7 @@ mod chaos {
             RunJournal::open_in(dir, JournalOptions::default()).unwrap(),
         ));
         let _guard = watchdog(format!("seed {seed}"));
-        let rng = Mutex::new(seed.wrapping_add(7).wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let rng = AtomicU64::new(seed.wrapping_add(7).wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let pick = |n: usize| (next(&rng) % n.max(1) as u64) as usize;
         let mut seen = HashMap::new();
         let mut revived = HashSet::new();
@@ -3648,7 +3650,7 @@ mod chaos {
         {
             let mut events = rig.events.lock().await;
             for e in drain_events(&mut events) {
-                if let AgentEvent::RunFinished { handle, .. } = e.event {
+                if let AgentEvent::NativeRunFinished { handle, .. } = e.event {
                     *finished.entry(handle).or_default() += 1;
                 }
             }
