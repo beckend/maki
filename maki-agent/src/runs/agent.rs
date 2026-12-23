@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use maki_config::ModelPolicy;
 use maki_providers::model::ModelTier;
 use maki_providers::provider::{self, Provider};
@@ -25,7 +26,7 @@ use super::notice::BODY_FILE_SUFFIX;
 use super::{
     AgentSpec, BodyRef, Clock, DoneReason as UnitDone, Terminal, UnitHub, UnitId, UnitResult,
 };
-use crate::agent::{LoadedInstructions, UNAVAILABLE_RESULT, load_instruction_text};
+use crate::agent::{LoadedInstructions, ModelSlot, UNAVAILABLE_RESULT, load_instruction_text};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -187,7 +188,23 @@ impl AgentLaunch {
             None => None,
         };
 
-        let mut model = resolve_model(&ctx.model, &ctx.model_policy, spec.model_tier.as_deref())?;
+        // A run that already has a model (one it spawned with, or one picked
+        // in its tab) keeps it; a tier or the parent's model only fills the
+        // gap a run without one leaves.
+        let mut model = match spec.model.as_deref() {
+            Some(asked) => match Model::from_spec(asked) {
+                Ok(found) if ctx.model_policy.allows(&found.spec()) => found,
+                Ok(_) => {
+                    tracing::warn!(spec = asked, "the run's model is excluded by policy");
+                    resolve_model(&ctx.model, &ctx.model_policy, spec.model_tier.as_deref())?
+                }
+                Err(e) => {
+                    tracing::warn!(spec = asked, error = %e, "the run's model no longer resolves");
+                    resolve_model(&ctx.model, &ctx.model_policy, spec.model_tier.as_deref())?
+                }
+            },
+            None => resolve_model(&ctx.model, &ctx.model_policy, spec.model_tier.as_deref())?,
+        };
         let provider: Arc<dyn Provider> = if model.spec() == ctx.model.spec() {
             Arc::clone(&ctx.provider)
         } else {
@@ -372,6 +389,9 @@ pub(super) struct AgentRun {
     pub(super) inbox: Arc<Inbox>,
     /// Where its permission prompts go and come back.
     pub(super) broker: Arc<PermissionBroker>,
+    /// The model the host picked for this run's next turns. `None` until one
+    /// is picked; the launch's model holds until it is.
+    model_override: ArcSwapOption<ModelSlot>,
     /// Test hooks: a named point of the driver parks until released.
     #[cfg(test)]
     pub(super) pauses: Mutex<std::collections::HashMap<&'static str, PauseHook>>,
@@ -399,10 +419,22 @@ impl AgentRun {
             info,
             inbox: Arc::new(Inbox::new(Phase::Running, max_message_bytes)),
             broker,
+            model_override: ArcSwapOption::const_empty(),
             #[cfg(test)]
             pauses: Mutex::default(),
             task: Mutex::new(None),
         })
+    }
+
+    /// The model this run's next turns run on, when the host picked one.
+    pub(super) fn model_override(&self) -> Option<Arc<ModelSlot>> {
+        self.model_override.load_full()
+    }
+
+    /// A host's pick for this run's next turns. The turn in flight keeps the
+    /// model it started on; the next one reads this.
+    pub(super) fn set_model(&self, slot: Arc<ModelSlot>) {
+        self.model_override.store(Some(slot));
     }
 
     /// Hard stop: the run's token, which every turn token descends from.
@@ -888,8 +920,16 @@ impl Driver {
             source: InputSource::Plugin,
         };
         let result = {
+            let params = match self.run.model_override() {
+                Some(slot) => AgentParams {
+                    provider: Arc::clone(&slot.provider),
+                    model: slot.model.clone(),
+                    ..launch.params.clone()
+                },
+                None => launch.params.clone(),
+            };
             let mut agent = Agent::new(
-                launch.params.clone(),
+                params,
                 AgentRunParams {
                     history: &mut *history,
                     gauge,

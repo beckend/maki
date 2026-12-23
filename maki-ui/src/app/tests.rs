@@ -5796,6 +5796,118 @@ fn a_rewind_keeps_a_native_run_tab() {
     );
 }
 
+/// A native run's tab has its own model selection: `/model` typed there opens
+/// the picker in front of that tab instead of jumping back to the main chat.
+#[test]
+fn model_command_in_a_run_tab_picks_for_the_run() {
+    const HANDLE: &str = "ag-m0del1";
+    let mut app = test_app();
+    let native = |event| {
+        subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
+    };
+    app.update(native(AgentEvent::NativeRunStarted {
+        handle: HANDLE.into(),
+        name: "reader".into(),
+        kind: "agent".into(),
+        parent: None,
+        depth: 1,
+        one_shot: false,
+    }));
+    let idx = app.chat_of_task(HANDLE).expect("the run has a tab");
+    app.set_active_chat(idx);
+
+    type_slash(&mut app);
+    for ch in "model".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(ch))));
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(
+        app.model_picker.is_open(),
+        "the picker opens for the run's model"
+    );
+    assert_eq!(app.active_chat, idx, "the run's tab stays in front");
+}
+
+/// The tab of a native run names the model its run spawned on, and selecting
+/// a model in that tab names the run in the action: the session's own model
+/// stays where it is.
+#[test]
+fn picking_a_model_in_a_run_tab_targets_the_run() {
+    const HANDLE: &str = "ag-m0del2";
+    const RUN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const PICKED: &str = "anthropic/claude-haiku-4-5";
+    let (mut app, models) = app_with_model_slot();
+    models.store(Some(Arc::new(ModelList {
+        specs: vec![PICKED.into(), RUN_MODEL.into()],
+        providers: HashMap::from([("anthropic".into(), ProviderStatus::Live)]),
+        loading: false,
+    })));
+    app.model_picker = ModelPicker::new(Arc::clone(&models)).sharing(Arc::new(PickerMemory::new(
+        Vec::new(),
+        std::collections::BTreeSet::from(["anthropic".into()]),
+    )));
+    let mut info = subagent_info(HANDLE, "reader");
+    info.model = Some(RUN_MODEL.into());
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::NativeRunStarted {
+            handle: HANDLE.into(),
+            name: "reader".into(),
+            kind: "agent".into(),
+            parent: None,
+            depth: 1,
+            one_shot: false,
+        },
+        subagent: Some(info),
+        run_id: maki_agent::BACKGROUND_RUN_ID,
+    })));
+    let idx = app.chat_of_task(HANDLE).expect("the run has a tab");
+    assert_eq!(
+        app.chats[idx].model_id.as_deref(),
+        Some(RUN_MODEL),
+        "the tab names the model its run spawned on"
+    );
+    app.set_active_chat(idx);
+
+    app.run_builtin(BuiltinAction::ModelPicker);
+    assert!(app.model_picker.is_open());
+    // The picker opened on the run's own model, the last row of the provider;
+    // the row above it is the other model of the same provider.
+    app.update(Msg::Key(key(KeyCode::Up)));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(
+        matches!(&actions[..], [Action::ChangeRunModel { handle, spec }] if handle == HANDLE && spec == PICKED),
+        "the pick has to name the run and the picked model"
+    );
+}
+
+/// A landed pick for a run renames the model in its tab and flashes which
+/// model its next turn uses.
+#[test]
+fn a_run_model_pick_updates_its_tab() {
+    const HANDLE: &str = "ag-m0del3";
+    const PICKED: &str = "anthropic/claude-haiku-4-5";
+    let mut app = test_app();
+    let native = |event| {
+        subagent_msg_with_run_id(event, HANDLE, Some("reader"), maki_agent::BACKGROUND_RUN_ID)
+    };
+    app.update(native(AgentEvent::NativeRunStarted {
+        handle: HANDLE.into(),
+        name: "reader".into(),
+        kind: "agent".into(),
+        parent: None,
+        depth: 1,
+        one_shot: false,
+    }));
+    let idx = app.chat_of_task(HANDLE).expect("the run has a tab");
+
+    app.run_model_picked(HANDLE, PICKED);
+
+    assert_eq!(app.chats[idx].model_id.as_deref(), Some(PICKED));
+    let flash = RUN_MODEL_SET.replace("{spec}", PICKED);
+    assert_eq!(app.status_bar.flash_text(), Some(flash.as_str()));
+}
+
 #[test_case(Duration::ZERO,          true  ; "keeps_fresh_error")]
 #[test_case(Duration::from_secs(60), false ; "clears_stale_error")]
 fn tick_error_expiry(age: Duration, expect_error: bool) {
@@ -14793,6 +14905,7 @@ fn a_remembered_run_keeps_its_kind() {
     let spec = maki_agent::runs::spec_for(
         stored.subagent_type.as_deref(),
         stored.run.as_ref().is_some_and(|run| run.one_shot),
+        stored.model.clone(),
     );
     assert_eq!(spec.subagent_type, "general");
     assert!(spec.one_shot);
@@ -14802,11 +14915,24 @@ fn a_remembered_run_keeps_its_kind() {
     assert_eq!(
         maki_agent::runs::spec_for(
             unknown.subagent_type.as_deref(),
-            unknown.run.as_ref().is_some_and(|run| run.one_shot)
+            unknown.run.as_ref().is_some_and(|run| run.one_shot),
+            unknown.model.clone(),
         )
         .subagent_type,
         "research",
         "a child the session does not describe is read-only"
+    );
+    let mut picked = stored.clone();
+    picked.model = Some("anthropic/claude-haiku-4-5".into());
+    let revived = maki_agent::runs::spec_for(
+        picked.subagent_type.as_deref(),
+        picked.run.as_ref().is_some_and(|run| run.one_shot),
+        picked.model.clone(),
+    );
+    assert_eq!(
+        revived.model.as_deref(),
+        Some("anthropic/claude-haiku-4-5"),
+        "the model the session kept is the model the run revives on"
     );
 }
 

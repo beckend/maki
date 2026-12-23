@@ -12,7 +12,7 @@ use maki_providers::{
     AgentError, ContentBlock, Message, Model, ProviderEvent, RequestOptions, Role, StopReason,
     StreamResponse, TokenUsage,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Mutex as AsyncMutex;
@@ -413,6 +413,90 @@ async fn a_woken_idle_agent_keeps_its_answer() {
     let view = settle(&rig, ack.id).await;
     assert_eq!(view.state.label(), "idle");
     assert_eq!(view.result.unwrap().summary, "second");
+}
+
+/// A model the host picked in a run's tab reaches the run's next turn: the
+/// next request goes to the picked provider on the picked model, and the
+/// turn in flight keeps the model it started on.
+#[tokio::test]
+async fn set_model_moves_the_next_turn_to_the_picked_slot() {
+    const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    let script = Script::new(vec![(CHILD, vec![Step::Reply(reply("first"))])]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({})).await;
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(view.state.label(), "idle");
+
+    let picked = Arc::new(crate::test_support::MockProvider::new(vec![reply(
+        "second",
+    )]));
+    let model = Model::from_spec(PICKED_MODEL).unwrap();
+    let slot = Arc::new(ModelSlot {
+        model: model.clone(),
+        provider: Arc::clone(&picked) as Arc<dyn Provider>,
+    });
+    rig.hub.set_model(rig.hub.main(), ack.id, slot).unwrap();
+    assert!(
+        rig.hub
+            .table()
+            .agents
+            .get(&ack.id)
+            .unwrap()
+            .model_override()
+            .is_some(),
+        "the run holds the pick for the next turn"
+    );
+
+    say(&rig, rig.hub.main(), ack.id, "more", DeliveryKind::Steer);
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(view.result.unwrap().summary, "second");
+    let requests = picked.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, model.id);
+    assert_eq!(
+        script.requests(CHILD),
+        1,
+        "the spawn provider answers no more turns once the run moved"
+    );
+}
+
+/// Only a live agent run takes a model pick: a finished run is refused, and
+/// so is an id the caller cannot reach.
+#[tokio::test]
+async fn set_model_refuses_runs_that_are_not_live() {
+    const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const SIBLING: &str = "SIBLING-SCRIPT";
+    let script = Script::new(vec![
+        (CHILD, vec![Step::Reply(reply("done"))]),
+        (SIBLING, vec![Step::Reply(reply("other"))]),
+    ]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+    settle(&rig, ack.id).await;
+    let sibling = spawn(&rig, SIBLING, json!({})).await;
+    settle(&rig, sibling.id).await;
+    let slot = || {
+        Arc::new(ModelSlot {
+            model: Model::from_spec(PICKED_MODEL).unwrap(),
+            provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
+        })
+    };
+    assert!(matches!(
+        rig.hub.set_model(rig.hub.main(), ack.id, slot()),
+        Err(UnitError::RecipientTerminal)
+    ));
+    let unknown = UnitId(MakiId::generate());
+    assert!(matches!(
+        rig.hub.set_model(rig.hub.main(), unknown, slot()),
+        Err(UnitError::NotReachable)
+    ));
+    assert!(
+        matches!(
+            rig.hub.set_model(sibling.id, ack.id, slot()),
+            Err(UnitError::NotReachable)
+        ),
+        "a sibling cannot point another run at a model"
+    );
 }
 
 /// A delegated child ends after its turn: the parent is woken by the
@@ -2642,6 +2726,7 @@ mod revive {
         let spec = AgentSpec {
             prompt: String::new(),
             subagent_type: "general".into(),
+            model: None,
             model_tier: None,
             thinking: None,
             output_schema: None,
@@ -2691,6 +2776,137 @@ mod revive {
         );
     }
 
+    /// A model picked in a run's tab is the run's model for good: it rides
+    /// the journal, so a revive after a restart comes back on it and the
+    /// next turn's request goes there.
+    #[tokio::test]
+    async fn a_picked_model_survives_a_restart_and_revive() {
+        const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+        // The revived launch builds the picked model's provider from the env.
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "not-a-credential") };
+        let script = Script::new(vec![(CHILD, vec![Step::Reply(reply("first"))])]);
+        let (rig, dir) = journaled(&script, UnitLimits::default());
+        let ack = spawn(&rig, CHILD, json!({})).await;
+        assert_eq!(settle(&rig, ack.id).await.state.label(), "idle");
+        let picked = Arc::new(ModelSlot {
+            model: Model::from_spec(PICKED_MODEL).unwrap(),
+            provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
+        });
+        rig.hub.set_model(rig.hub.main(), ack.id, picked).unwrap();
+        let spec = match &rig.hub.table().units.get(&ack.id).unwrap().kind {
+            UnitKind::Agent(spec) => spec.clone(),
+            UnitKind::Shell(_) => panic!("an agent run"),
+        };
+        assert_eq!(spec.model.as_deref(), Some(PICKED_MODEL));
+        stop(&rig, ack.id).await;
+        rig.hub.journal.get().unwrap().flush();
+        // Drop the hub (and the journal lock) while keeping the journal
+        // files: the temp dir goes with the rig, and the context holds a hub
+        // of its own.
+        let Rig {
+            hub,
+            ctx,
+            dir: _keep,
+            ..
+        } = rig;
+        drop(ctx);
+        drop(hub);
+
+        // The next process opens the same journal.
+        let script2 = Script::new(vec![]);
+        let rig2 = self::rig(&script2);
+        rig2.hub
+            .attach_journal(Arc::new(reopen_journal(dir.clone())));
+        assert!(rig2.hub.reconcile().lost.is_empty());
+        let id = rig2
+            .hub
+            .resolve(rig2.hub.main(), ack.handle.as_str())
+            .unwrap();
+        let plan = rig2
+            .hub
+            .revive_plan(rig2.hub.main(), id)
+            .unwrap()
+            .expect("the finished run is revivable");
+        assert_eq!(plan.spec.model.as_deref(), Some(PICKED_MODEL));
+        let launch = AgentLaunch::prepare(&rig2.ctx, &plan.spec).await.unwrap();
+        assert_eq!(
+            launch.model_spec, PICKED_MODEL,
+            "the revived run starts on the model picked before the restart"
+        );
+    }
+
+    /// A run the journal already knows takes the model the session kept: a
+    /// journal that predates the pick still revives the run on it.
+    #[test]
+    fn remember_run_gives_a_known_run_the_model_the_session_kept() {
+        const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+        let script = Script::new(vec![]);
+        let rig = rig(&script);
+        let spec = |model: Option<&str>| AgentSpec {
+            prompt: String::new(),
+            subagent_type: "general".into(),
+            model: model.map(str::to_owned),
+            model_tier: None,
+            thinking: None,
+            output_schema: None,
+            fork: false,
+            one_shot: true,
+            timeout_secs: 600,
+        };
+        let id = rig
+            .hub
+            .remember_run("ag-lost02", "lost", spec(None), rig.hub.main(), Vec::new())
+            .unwrap();
+        let again = rig
+            .hub
+            .remember_run(
+                "ag-lost02",
+                "lost",
+                spec(Some(PICKED_MODEL)),
+                rig.hub.main(),
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(again, id);
+        let unit_spec = match &rig.hub.table().units.get(&id).unwrap().kind {
+            UnitKind::Agent(spec) => spec.clone(),
+            UnitKind::Shell(_) => panic!("an agent run"),
+        };
+        assert_eq!(unit_spec.model.as_deref(), Some(PICKED_MODEL));
+    }
+
+    /// A spec that names its model prepares that model, not the parent's;
+    /// a spec whose model no longer resolves falls back to the tier and the
+    /// parent.
+    #[tokio::test]
+    async fn prepare_resolves_the_specs_model_before_the_parents() {
+        const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+        // Building the picked model's provider reads the key from the env.
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "not-a-credential") };
+        let script = Script::new(vec![]);
+        let rig = rig(&script);
+        let spec = AgentSpec {
+            prompt: "hi".into(),
+            subagent_type: "general".into(),
+            model: Some(PICKED_MODEL.into()),
+            model_tier: None,
+            thinking: None,
+            output_schema: None,
+            fork: false,
+            one_shot: true,
+            timeout_secs: 600,
+        };
+        let launch = AgentLaunch::prepare(&rig.ctx, &spec).await.unwrap();
+        assert_eq!(launch.model_spec, PICKED_MODEL);
+        assert_ne!(launch.model_spec, rig.ctx.model.spec());
+        let broken = AgentSpec {
+            model: Some("not-a-spec".into()),
+            ..spec
+        };
+        let launch = AgentLaunch::prepare(&rig.ctx, &broken).await.unwrap();
+        assert_eq!(launch.model_spec, rig.ctx.model.spec());
+    }
+
     #[tokio::test]
     async fn a_completed_one_shot_agent_is_revivable() {
         let script = Script::new(vec![(
@@ -2732,6 +2948,7 @@ mod revive {
         let spec = AgentSpec {
             prompt: String::new(),
             subagent_type: "general".into(),
+            model: None,
             model_tier: None,
             thinking: None,
             output_schema: None,
@@ -2789,6 +3006,7 @@ mod revive {
         let spec = AgentSpec {
             prompt: String::new(),
             subagent_type: "general".into(),
+            model: None,
             model_tier: None,
             thinking: None,
             output_schema: None,
@@ -2852,6 +3070,7 @@ mod revive {
         let spec = AgentSpec {
             prompt: String::new(),
             subagent_type: "general".into(),
+            model: None,
             model_tier: None,
             thinking: None,
             output_schema: None,
@@ -3026,10 +3245,13 @@ mod revive {
         assert_eq!(back.timeout_secs, 90);
         assert_eq!(back.prompt, CHILD);
         assert_eq!(back.model_tier, spec.model_tier);
-        // And the rebuilt launch carries the structured-output tool of the schema.
+        assert_eq!(back.model.as_deref(), Some("anthropic/some-model"));
+        // The rebuilt launch carries the structured-output tool of the schema,
+        // on the model the journal recorded.
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "not-a-credential") };
         let launch = AgentLaunch::prepare(&rig.ctx, &back).await.unwrap();
         assert!(launch.has_schema());
-        assert_eq!(launch.model_spec, rig.ctx.model.spec());
+        assert_eq!(launch.model_spec, "anthropic/some-model");
     }
 
     #[tokio::test]

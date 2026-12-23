@@ -118,7 +118,10 @@ const MAIN_CHAT: usize = 0;
 const NO_RUN_TAB: &str = "That run has no tab in this session";
 const STOP_USAGE: &str = "Usage: /stop <name|handle|all>";
 const NO_LIVE_RUNS: &str = "No run is live";
-const RUN_NOT_LIVE: &str = "That run has already finished";
+pub(crate) const RUN_NOT_LIVE: &str = "That run has already finished";
+pub(crate) const RUN_MODEL_SET: &str = "This run's next turn runs on {spec}";
+pub(crate) const RUN_MODEL_NO_SESSION: &str =
+    "The session is not live, so its runs cannot change model";
 const UNKNOWN_RUN: &str = "No such run: ";
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
@@ -859,6 +862,35 @@ impl App {
     /// brings it back from its transcript.
     fn run_tab_takes_input(&self) -> bool {
         self.native_tab(self.active_chat).is_some()
+    }
+
+    /// The handle of the native run whose tab is in front, when one is.
+    fn active_run_handle(&self) -> Option<String> {
+        self.native_tab(self.active_chat)
+            .map(|run| run.handle.clone())
+    }
+
+    /// The model the picker opens on: a native run's own when its tab is in
+    /// front, the session's otherwise.
+    fn picker_model_spec(&self) -> String {
+        self.active_run_handle()
+            .and_then(|_| self.chats[self.active_chat].model_id.clone())
+            .unwrap_or_else(|| self.state.model.spec())
+    }
+
+    /// A run's model pick landed: its tab names the new model from here on,
+    /// and its next turn runs on it.
+    pub(crate) fn run_model_picked(&mut self, handle: &str, spec: &str) {
+        let Some(chat) = self
+            .chats
+            .iter_mut()
+            .find(|chat| chat.task_id().is_some_and(|id| id.as_ref() == handle))
+        else {
+            return;
+        };
+        chat.model_id = Some(spec.to_owned());
+        let text = RUN_MODEL_SET.replace("{spec}", spec);
+        self.flash(text);
     }
 
     /// Keeps `RunsView` in step with the hub's run events, shells included.
@@ -1914,9 +1946,10 @@ impl App {
             }),
             KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
                 ModelPickerAction::Consumed => vec![],
-                ModelPickerAction::Select(spec) => {
-                    vec![Action::ChangeModel(spec)]
-                }
+                ModelPickerAction::Select(spec) => match self.active_run_handle() {
+                    Some(handle) => vec![Action::ChangeRunModel { handle, spec }],
+                    None => vec![Action::ChangeModel(spec)],
+                },
                 ModelPickerAction::AssignTier(spec, tier) => {
                     vec![Action::AssignTier(spec, tier)]
                 }
@@ -2048,11 +2081,14 @@ impl App {
         match self.command_palette.handle_key(key, &self.input_box.buffer) {
             CommandAction::Consumed => PaletteKey::Swallowed,
             CommandAction::Execute(cmd) => {
-                // Commands act on the session, so the main chat comes to
-                // front. Clear the box first, or the command would stay
+                // `/model` in a native run's tab picks that run's model. Every
+                // other command acts on the session, so the main chat comes
+                // to front. Clear the box first, or the command would stay
                 // behind as the subagent chat's draft.
                 self.input_box.discard();
-                self.set_active_chat(MAIN_CHAT);
+                if !(cmd.name == "/model" && self.run_tab_takes_input()) {
+                    self.set_active_chat(MAIN_CHAT);
+                }
                 PaletteKey::Handled(self.run_command(cmd, 0))
             }
             CommandAction::Complete(text) => {
@@ -2177,7 +2213,7 @@ impl App {
                 true
             }
             BuiltinAction::ModelPicker => {
-                self.model_picker.open(&self.state.model.spec());
+                self.model_picker.open(&self.picker_model_spec());
                 return (true, vec![Action::RefreshModels]);
             }
             BuiltinAction::InputRaw => {

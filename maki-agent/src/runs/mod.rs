@@ -40,12 +40,14 @@ use event_listener::Event;
 use maki_providers::{Message, TokenUsage};
 use maki_storage::frame::TopologyFacts;
 use maki_storage::id::MakiId;
+use maki_storage::runs::ModelRec;
 use serde::Deserialize;
 use serde_json::Value;
 #[cfg(test)]
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::EventSender;
+use crate::ModelSlot;
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::tools::ToolAudience;
 use crate::tools::registry::Tool;
@@ -217,6 +219,10 @@ impl RunKind {
 pub struct AgentSpec {
     pub prompt: String,
     pub subagent_type: String,
+    /// The model the run runs on: the one it was spawned with, or the one
+    /// picked in its tab since. `None` resolves from `model_tier` and the
+    /// parent when the run is revived.
+    pub model: Option<String>,
     pub model_tier: Option<String>,
     pub thinking: Option<String>,
     pub output_schema: Option<Value>,
@@ -508,6 +514,7 @@ impl SpawnRequest {
                 UnitKind::Agent(AgentSpec {
                     prompt,
                     subagent_type: self.subagent_type.unwrap_or_else(|| "general".into()),
+                    model: None,
                     model_tier: self.model_tier,
                     thinking: self.thinking,
                     output_schema: self.output_schema,
@@ -1076,7 +1083,13 @@ impl UnitHub {
             None => default_timeout.clamp(1, ceiling),
         };
         req.timeout_secs = Some(asked);
-        let kind = req.into_kind()?;
+        let mut kind = req.into_kind()?;
+        // The concrete model the run starts on is part of what it is: a
+        // revive (in this process or the next) comes back on it, not on
+        // whatever the parent runs by then.
+        if let (UnitKind::Agent(spec), Some(launch)) = (&mut kind, &launch) {
+            spec.model = Some(launch.model_spec.clone());
+        }
         let mut table = self.table();
         let caller_depth = self.depth_of(&table, caller)?;
         if table
@@ -2221,6 +2234,40 @@ impl UnitHub {
 }
 
 impl UnitHub {
+    /// Points a live agent run at another model for its next turns. The turn
+    /// in flight keeps the model it started on: the run reads the pick when
+    /// it builds the next one. The pick is the run's model from here on: it
+    /// rides the unit's spec and the journal, so a revive after this process
+    /// is gone comes back on it too.
+    pub fn set_model(
+        self: &Arc<Self>,
+        caller: UnitId,
+        id: UnitId,
+        slot: Arc<ModelSlot>,
+    ) -> Result<(), UnitError> {
+        let mut table = self.table();
+        if !self.is_below(&table, caller, id) {
+            return Err(UnitError::NotReachable);
+        }
+        let unit = table.units.get_mut(&id).ok_or(UnitError::UnknownRun)?;
+        if unit.state.is_done() {
+            return Err(UnitError::RecipientTerminal);
+        }
+        let handle = unit.handle.to_string();
+        if let UnitKind::Agent(spec) = &mut unit.kind {
+            spec.model = Some(slot.model.spec());
+        }
+        let run = table.agents.get(&id).ok_or(UnitError::NotAgent)?;
+        let model = slot.model.spec();
+        run.set_model(slot);
+        self.jot(maki_storage::runs::JournalRecord::Model(ModelRec {
+            handle,
+            model,
+        }));
+        self.release(table);
+        Ok(())
+    }
+
     /// Queues a message from `from` for `to`. Reachability is the tree: a run
     /// talks to its parent, its direct children and `main`; `main` and `user`
     /// reach every agent. Siblings are reachable only with `[agent.runs]

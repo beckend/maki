@@ -580,6 +580,11 @@ impl App {
         chat.plugin = plugin.clone();
         chat.clock = Some(TaskClock::start());
         fill_missing_subagent_info(&mut chat, subagent);
+        // The tab shows the model its subagent runs on, not the session's:
+        // a task keeps the model it spawned with until its own tab picks one.
+        if chat.model_id.is_none() {
+            chat.model_id.clone_from(&subagent.model);
+        }
         self.chats.push(chat);
         idx
     }

@@ -326,6 +326,12 @@ pub enum Action {
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
     ChangeModel(String),
+    /// The model picker picked in a native run's tab: that run's next turns
+    /// run on it, and the session's own model stays where it is.
+    ChangeRunModel {
+        handle: String,
+        spec: String,
+    },
     /// The session's context window cap moved; re-derive its model slot.
     ReapplyModel,
     /// A providers.toml model row changed, so every session resolves again.

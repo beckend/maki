@@ -75,6 +75,8 @@ pub enum JournalRecord {
     Hdr(HdrRec),
     Spawn(SpawnRec),
     State(StateRec),
+    /// The model the run's next turns use, picked after the spawn.
+    Model(ModelRec),
     Msg(MsgRec),
     Ack(AckRec),
     Notice(NoticeRec),
@@ -90,9 +92,22 @@ impl JournalRecord {
         matches!(self, Self::State(s) if s.state == STATE_REVIVED)
             || matches!(
                 self,
-                Self::Hdr(_) | Self::Spawn(_) | Self::Term(_) | Self::Proc(_) | Self::Mark(_)
+                Self::Hdr(_)
+                    | Self::Spawn(_)
+                    | Self::Model(_)
+                    | Self::Term(_)
+                    | Self::Proc(_)
+                    | Self::Mark(_)
             )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelRec {
+    pub handle: String,
+    /// The spec the picker picked, e.g. `anthropic/claude-haiku-4-5`.
+    pub model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -347,6 +362,13 @@ impl Replay {
                     } else if run.term.is_none() {
                         run.state = s.state;
                     }
+                }
+            }
+            JournalRecord::Model(m) => {
+                if let Some(run) = self.run_mut(&m.handle)
+                    && let Some(spec) = run.spawn.spec.as_object_mut()
+                {
+                    spec.insert("model".to_owned(), Value::String(m.model));
                 }
             }
             JournalRecord::Proc(p) => {
@@ -1056,6 +1078,36 @@ mod tests {
         let again = j.replay();
         assert_eq!(again.runs.len(), 2);
         assert_eq!(again.corrupt, 0);
+    }
+
+    /// A model picked after the spawn replaces the one the spawn record
+    /// carries, and compaction writes the patched spec out: a revive after a
+    /// restart comes back on the picked model.
+    #[test]
+    fn a_model_record_replaces_the_spawn_spec_model() {
+        const OLD: &str = "anthropic/claude-sonnet-4-5";
+        const PICKED: &str = "anthropic/claude-haiku-4-5";
+        let dir = tempfile::tempdir().unwrap();
+        let j = open(dir.path());
+        let mut rec = spawn("ag-1");
+        if let JournalRecord::Spawn(s) = &mut rec {
+            s.spec["model"] = serde_json::json!(OLD);
+        }
+        j.append(rec);
+        j.append(JournalRecord::Model(ModelRec {
+            handle: "ag-1".into(),
+            model: PICKED.into(),
+        }));
+        let replay = j.replay();
+        assert_eq!(replay.runs[0].spawn.spec["model"], PICKED);
+        drop(j);
+        let compacted = Replay::read(dir.path()).compacted(1);
+        let text: String = compacted
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap() + "\n")
+            .collect();
+        let after = Replay::parse(text.as_bytes());
+        assert_eq!(after.runs[0].spawn.spec["model"], PICKED);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
+use maki_agent::runs::UnitError;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
@@ -72,8 +73,8 @@ use crate::app::mode::Mode;
 use crate::app::shell::{ShellEvent, spawn_shell};
 use crate::app::tasks::TaskWatch;
 use crate::app::{
-    App, Attention, Msg, Notification, QueuedMessage, SubmitOutcome, session_has_content,
-    turn_response,
+    App, Attention, Msg, Notification, QueuedMessage, RUN_MODEL_NO_SESSION, RUN_NOT_LIVE,
+    SubmitOutcome, session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -735,8 +736,16 @@ struct CreatedSession {
 /// What a slot is wanted for.
 enum Wanted {
     Pick(Pick),
+    /// A model picked in a native run's tab, for that run's next turns.
+    RunModel(RunModelPick),
     Open(PendingFocus, OpenSession),
     Create(CreatedSession),
+}
+
+struct RunModelPick {
+    /// The tab's slot cell, which identifies the session that asked.
+    tab: Weak<ArcSwap<ModelSlot>>,
+    handle: String,
 }
 
 struct Waiter {
@@ -2255,6 +2264,8 @@ impl<'t> EventLoop<'t> {
             match (wanted, built) {
                 (Wanted::Pick(pick), Ok(slot)) => self.apply_pick(pick, spec, slot),
                 (Wanted::Pick(pick), Err(error)) => self.refuse_pick(pick.origin, error),
+                (Wanted::RunModel(pick), Ok(slot)) => self.apply_run_model(pick, spec, slot),
+                (Wanted::RunModel(_), Err(error)) => self.focused_app().flash(error),
                 (Wanted::Open(focus, open), built) => {
                     let (slot, fallback) = self.session_slot(&spec, built);
                     self.show_opened(open, focus, slot, fallback);
@@ -2558,6 +2569,7 @@ impl<'t> EventLoop<'t> {
             Action::RewindAgent(history) => self.respawn_agent(idx, history, Respawn::Rewind),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
+            Action::ChangeRunModel { handle, spec } => self.change_run_model(idx, handle, spec),
             Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),
             Action::RebuildModel => self.rebuild_models(),
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
@@ -2697,6 +2709,41 @@ impl<'t> EventLoop<'t> {
             PickOrigin::Lua { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
+        }
+    }
+
+    /// A model picked in a native run's tab: the run's next turn runs on it,
+    /// and the session's own model stays where it is.
+    fn change_run_model(&mut self, idx: usize, handle: String, spec: String) {
+        let tab = Arc::downgrade(&self.sessions[idx].slot);
+        self.wait_for_slot(spec, Wanted::RunModel(RunModelPick { tab, handle }));
+    }
+
+    fn apply_run_model(&mut self, pick: RunModelPick, spec: String, slot: Arc<ModelSlot>) {
+        let Some(idx) = self
+            .sessions
+            .iter()
+            .position(|rt| Weak::ptr_eq(&Arc::downgrade(&rt.slot), &pick.tab))
+        else {
+            return;
+        };
+        let rt = &mut self.sessions[idx];
+        let Some(runs) = rt.app.live_runs() else {
+            rt.app.flash(RUN_MODEL_NO_SESSION.into());
+            return;
+        };
+        let hub = &runs.hub;
+        let changed = hub
+            .resolve(hub.main(), &pick.handle)
+            .and_then(|to| hub.set_model(hub.main(), to, slot));
+        match changed {
+            Ok(()) => rt.app.run_model_picked(&pick.handle, &spec),
+            Err(UnitError::UnknownRun | UnitError::NotReachable | UnitError::RecipientTerminal) => {
+                rt.app.flash(RUN_NOT_LIVE.into())
+            }
+            Err(e) => rt
+                .app
+                .flash(format!("Could not change the run's model: {e}")),
         }
     }
 

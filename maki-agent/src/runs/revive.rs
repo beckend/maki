@@ -82,8 +82,21 @@ impl UnitHub {
         transcript: Vec<Message>,
     ) -> Result<UnitId, UnitError> {
         let mut table = self.table();
-        if let Some(id) = table.handles.get(&UnitHandle(handle.into())) {
-            return Ok(*id);
+        if let Some(&id) = table.handles.get(&UnitHandle(handle.into())) {
+            // The journal already knows the run. The session may carry the
+            // model it picked since, which the journal does not have yet.
+            let unit = if table.units.contains_key(&id) {
+                table.units.get_mut(&id)
+            } else {
+                table.tombstones.get_mut(&id)
+            };
+            if let Some(unit) = unit
+                && let UnitKind::Agent(existing) = &mut unit.kind
+                && existing.model.is_none()
+            {
+                existing.model.clone_from(&spec.model);
+            }
+            return Ok(id);
         }
         if !UnitName::is_valid(name) {
             return Err(UnitError::BadField {
@@ -558,10 +571,11 @@ pub fn remember_session_runs(hub: &UnitHub, session: &StoredSession) {
         if run.kind != "agent" {
             continue;
         }
-        if hub.resolve(hub.main(), &run.handle).is_ok() {
-            continue;
-        }
-        let spec = spec_for(sub.subagent_type.as_deref(), run.one_shot);
+        let spec = spec_for(
+            sub.subagent_type.as_deref(),
+            run.one_shot,
+            sub.model.clone(),
+        );
         let transcript = session
             .subagent_messages()
             .get(&run.handle)
@@ -575,10 +589,11 @@ pub fn remember_session_runs(hub: &UnitHub, session: &StoredSession) {
 /// The prompt is not sent again (a revived run starts from its transcript),
 /// and a child the session does not describe is read-only, so the tools it
 /// comes back with are never wider than the ones it had.
-pub fn spec_for(subagent_type: Option<&str>, one_shot: bool) -> AgentSpec {
+pub fn spec_for(subagent_type: Option<&str>, one_shot: bool, model: Option<String>) -> AgentSpec {
     AgentSpec {
         prompt: String::new(),
         subagent_type: subagent_type.unwrap_or("research").to_owned(),
+        model,
         model_tier: None,
         thinking: None,
         output_schema: None,

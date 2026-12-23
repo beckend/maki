@@ -45,7 +45,7 @@ pub(super) fn spawn_record(unit: &Unit, model: Option<&str>) -> SpawnRec {
             "prompt": s.prompt,
             "subagent_type": s.subagent_type,
             "audience": s.subagent_type,
-            "model": model,
+            "model": s.model.as_deref().or(model),
             "model_tier": s.model_tier,
             "thinking": s.thinking,
             "output_schema": s.output_schema,
@@ -468,6 +468,7 @@ pub(super) fn agent_spec_from_json(spec: &Value) -> AgentSpec {
     AgentSpec {
         prompt: text("prompt").unwrap_or_default(),
         subagent_type: text("subagent_type").unwrap_or_else(|| "general".to_owned()),
+        model: text("model"),
         model_tier: text("model_tier"),
         thinking: text("thinking"),
         output_schema: spec.get("output_schema").filter(|v| !v.is_null()).cloned(),
