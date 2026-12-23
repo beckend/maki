@@ -26,7 +26,7 @@ use super::frame::{
 use super::history::{Cutter, History, sanitize_cancelled_history, sanitize_dropped_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
-use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_retry};
+use super::streaming::{Answered, OutputBudget, StreamError, StreamRequest, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpSession, ToolDeferral};
@@ -131,6 +131,10 @@ pub struct ModelSlot {
     pub provider: Arc<dyn Provider>,
 }
 
+/// A host's live model pick, read at every request boundary: a retry that
+/// was waiting on the old model goes out on the new one.
+pub type LiveModelSource = dyn Fn() -> Option<Arc<ModelSlot>> + Send + Sync;
+
 enum TurnOutcome {
     Continue,
     Done(DoneReason),
@@ -233,6 +237,8 @@ pub struct Agent<'h> {
     /// What other runs send this one; present for `main` and native agents.
     inbox: Option<Arc<crate::runs::Inbox>>,
     model_sync: Option<Arc<ArcSwap<ModelSlot>>>,
+    /// A host's live pick for this run, read at every request boundary.
+    live_model: Option<Arc<LiveModelSource>>,
     stop_continuations: u32,
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
@@ -290,6 +296,7 @@ impl<'h> Agent<'h> {
                 .and_then(|runs| runs.hub.inbox_of(runs.self_run)),
             runs: params.runs,
             model_sync: None,
+            live_model: None,
             stop_continuations: 0,
             moved_last_round: false,
         }
@@ -299,6 +306,13 @@ impl<'h> Agent<'h> {
     /// keeps the model it started with.
     pub fn with_model_sync(mut self, slot: Arc<ArcSwap<ModelSlot>>) -> Self {
         self.model_sync = Some(slot);
+        self
+    }
+
+    /// Reads the host's live model pick at every request boundary, so a
+    /// retry that was waiting on the old model goes out on the new one.
+    pub fn with_live_model(mut self, live: Arc<LiveModelSource>) -> Self {
+        self.live_model = Some(live);
         self
     }
 
@@ -714,6 +728,18 @@ impl<'h> Agent<'h> {
             .is_some_and(|live| has_send(live.tools.definitions()))
     }
 
+    /// A live model pick taken during a retry: the request went out on this
+    /// model, so the run continues on it.
+    fn adopt_answered_model(&mut self, answered: &Answered) {
+        if self.model.spec() != answered.model.spec() {
+            self.model = Arc::new(answered.model.clone());
+            self.history.refit_live(&self.model);
+        }
+        if let Some(provider) = &answered.provider {
+            self.provider = Arc::clone(provider);
+        }
+    }
+
     /// Picks up a model selected or refreshed while the run was working. The
     /// prompt stays, and the next request tells the model about the switch.
     ///
@@ -847,6 +873,7 @@ impl<'h> Agent<'h> {
                 output_budget: OutputBudget::Planned(self.config.max_turn_output),
                 session_id: self.session_id.as_ref(),
                 retry: self.retry_policy(),
+                live_model: self.live_model.as_deref(),
             },
             Some(self.gauge),
             &self.event_tx,
@@ -859,6 +886,7 @@ impl<'h> Agent<'h> {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 self.rejections = 0;
+                self.adopt_answered_model(&answered);
                 accept_sent_images(&self.model, self.history.as_slice());
                 self.history
                     .note_sent(self.opts, answered.output_budget, answered.sent_at);

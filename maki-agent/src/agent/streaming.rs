@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_providers::provider::Provider;
@@ -11,8 +12,9 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{info, warn};
 
+use super::LiveModelSource;
 use crate::cancel::CancelToken;
 use crate::{AgentError, AgentEvent, EventSender};
 
@@ -216,7 +218,15 @@ pub(crate) struct Answered {
     /// When the answered attempt went out, which is when its prompt cache
     /// entry was last read or written.
     pub sent_at: Instant,
+    /// The model the answered attempt went out on: a live pick made during a
+    /// retry moves it off the one the request started on.
+    pub model: Model,
+    /// The provider it went out on, when a live pick moved it.
+    pub provider: Option<Arc<dyn Provider>>,
 }
+
+/// How often a retry wait checks the host's live model pick.
+const LIVE_PICK_POLL: Duration = Duration::from_millis(100);
 
 /// One request, with everything that describes it. A struct and not a dozen
 /// positional arguments, because the retry loop below re-sends it with one
@@ -231,6 +241,9 @@ pub(crate) struct StreamRequest<'a> {
     pub output_budget: OutputBudget,
     pub session_id: Option<&'a SessionRef>,
     pub retry: RetryPolicy,
+    /// The host's live model pick, read at every request boundary so a retry
+    /// that was waiting on the old model goes out on the new one.
+    pub live_model: Option<&'a LiveModelSource>,
 }
 
 /// `gauge` is `None` for a request whose messages are not the session's, as
@@ -246,23 +259,25 @@ pub(crate) async fn stream_with_retry(
     let StreamRequest {
         provider,
         model,
-        messages,
+        messages: origin,
         system,
         tools,
-        opts,
+        opts: base_opts,
         output_budget,
         session_id,
-        retry,
+        retry: retry_policy,
+        live_model,
     } = req;
     let runs_tools = gauge.is_some();
-    let opts = opts.clamped(model);
+    let mut model_cur = model.clone();
+    let mut opts = base_opts.clamped(&model_cur);
     // The session's own size wins where it is larger, being a count a provider
     // made rather than a byte estimate.
     let measured = gauge.as_deref().map_or(0, ContextGauge::size);
-    let prompt = estimate_prompt_tokens(messages, system, tools).max(measured);
-    let floor = min_output(model);
-    let roomy = output_budget.for_prompt(model, opts, 0);
-    let mut budget = output_budget.for_prompt(model, opts, prompt);
+    let prompt = estimate_prompt_tokens(origin, system, tools).max(measured);
+    let mut floor = min_output(&model_cur);
+    let mut roomy = output_budget.for_prompt(&model_cur, opts, 0);
+    let mut budget = output_budget.for_prompt(&model_cur, opts, prompt);
     let mut budget_retries = 0;
     // Counted here rather than off `retry`, which neither a budget retry nor a
     // rotation spends, so the number otel and the status bar show never repeats
@@ -271,20 +286,56 @@ pub(crate) async fn stream_with_retry(
     // Rebuilding images a provider would refuse can take real time on the
     // first request of a session full of screenshots, and it all happens
     // before anything below can observe a cancel.
-    let adapted = cancel
-        .race(maki_providers::adapt_images_for_model(model, messages))
+    let mut adapted = cancel
+        .race(maki_providers::adapt_images_for_model(&model_cur, origin))
         .await
         .map_err(|_| StreamError::Cancelled {
             streamed: String::new(),
         })?;
-    let messages = &*adapted;
-    let mut retry = RetryState::new(retry, provider.keys().map_or(1, |keys| keys.key_count()));
+    let mut live_provider: Option<Arc<dyn Provider>> = None;
+    let mut retry = RetryState::new(
+        retry_policy,
+        provider.keys().map_or(1, |keys| keys.key_count()),
+    );
     loop {
+        // A live pick made while the request retried goes out on the next
+        // attempt: the retry budget and the model's own numbers start over,
+        // as neither says anything about the provider just picked.
+        if let Some(slot) = live_model.and_then(|source| source())
+            && slot.model.spec() != model_cur.spec()
+        {
+            info!(
+                from = %model_cur.id,
+                to = %slot.model.id,
+                "adopting the live model pick during retry"
+            );
+            model_cur = slot.model.clone();
+            live_provider = Some(Arc::clone(&slot.provider));
+            opts = base_opts.clamped(&model_cur);
+            floor = min_output(&model_cur);
+            roomy = output_budget.for_prompt(&model_cur, opts, 0);
+            budget = output_budget.for_prompt(&model_cur, opts, prompt);
+            budget_retries = 0;
+            attempt = 0;
+            let key_count = live_provider
+                .as_ref()
+                .and_then(|p| p.keys())
+                .map_or(1, |keys| keys.key_count());
+            retry = RetryState::new(retry_policy, key_count);
+            adapted = cancel
+                .race(maki_providers::adapt_images_for_model(&model_cur, origin))
+                .await
+                .map_err(|_| StreamError::Cancelled {
+                    streamed: String::new(),
+                })?;
+        }
+        let current_provider: &dyn Provider = live_provider.as_deref().unwrap_or(provider);
+        let messages: &[Message] = &adapted;
         // The turn budget is all that moves. What the model declares stays put:
         // the thinking a request may spend is read off the `max_tokens` this
         // produces, so the two can never disagree, whatever a provider
         // rewrites on the way out.
-        let fitted = model.with_turn_output(budget);
+        let fitted = model_cur.with_turn_output(budget);
         let model = &fitted;
         let started = Instant::now();
         let (ptx, prx) = unbounded_channel();
@@ -296,7 +347,10 @@ pub(crate) async fn stream_with_retry(
         // retry slept on a server `Retry-After` never pays for the attempt it
         // woke up to make.
         let result = cancel
-            .race(provider.stream_message(model, messages, system, tools, &ptx, opts, session_id))
+            .race(
+                current_provider
+                    .stream_message(model, messages, system, tools, &ptx, opts, session_id),
+            )
             .await
             .unwrap_or(Err(AgentError::Cancelled));
         drop(ptx);
@@ -313,6 +367,8 @@ pub(crate) async fn stream_with_retry(
                     output_budget: budget,
                     squeezed: budget < roomy,
                     sent_at: started,
+                    model: model_cur.clone(),
+                    provider: live_provider.clone(),
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -336,7 +392,7 @@ pub(crate) async fn stream_with_retry(
                 // first, on nobody's budget.
                 let rotated = e.should_rotate_key()
                     && retry.book_rotation()
-                    && provider.keys().is_some_and(|keys| keys.rotate());
+                    && current_provider.keys().is_some_and(|keys| keys.rotate());
                 // Every arm below only decides what the next attempt costs, so
                 // the one tail after them is the only way round the loop.
                 let (message, delay) = if rotated {
@@ -404,9 +460,33 @@ pub(crate) async fn stream_with_retry(
                     delay_ms,
                 })?;
                 if !delay.is_zero() {
-                    let _ = cancel.race(sleep(delay)).await;
+                    let model_changed = || {
+                        live_model
+                            .and_then(|source| source())
+                            .is_some_and(|slot| slot.model.spec() != model_cur.spec())
+                    };
+                    wait_retry(delay, cancel, model_changed).await;
                 }
             }
+        }
+    }
+}
+
+/// Sleeps out a retry delay, returning early once the host's live model pick
+/// changed: the old provider's wait says nothing about the picked one.
+async fn wait_retry(delay: Duration, cancel: &CancelToken, model_changed: impl Fn() -> bool) {
+    let deadline = Instant::now() + delay;
+    loop {
+        if model_changed() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let step = (deadline - now).min(LIVE_PICK_POLL);
+        if cancel.race(sleep(step)).await.is_err() {
+            return;
         }
     }
 }
@@ -763,6 +843,7 @@ mod tests {
                 output_budget,
                 session_id: None,
                 retry,
+                live_model: None,
             },
             gauge,
             &EventSender::new(tx, 0),
@@ -876,6 +957,81 @@ mod tests {
         assert!(matches!(result, Err(StreamError::Other(_))));
     }
 
+    /// A model picked while a request is waiting out a retry goes out on the
+    /// next attempt: the new provider's quota is not the old one's.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_pick_moves_a_retrying_request_to_it() {
+        const FIRST: &str = "anthropic/claude-sonnet-4-5";
+        const PICKED: &str = "anthropic/claude-haiku-4-5";
+        let first = RefusingServer {
+            status: 429,
+            requests: Mutex::default(),
+        };
+        let picked = crate::test_support::MockProvider::new(vec![StreamResponse {
+            message: Message::user("ok".into()),
+            stop_reason: Some(maki_providers::StopReason::EndTurn),
+            ..Default::default()
+        }]);
+        let picked_requests = Arc::clone(&picked.requests);
+        let picked_provider: Arc<dyn Provider> = Arc::new(picked);
+        let picked_model = Model::from_spec(PICKED).unwrap();
+        let live_slot = Arc::new(Mutex::new(None::<Arc<crate::agent::ModelSlot>>));
+        let live: Arc<LiveModelSource> = {
+            let slot = Arc::clone(&live_slot);
+            Arc::new(move || slot.lock().unwrap().clone())
+        };
+        // The pick lands while the old provider's retry waits out its delay.
+        tokio::spawn({
+            let slot = Arc::clone(&live_slot);
+            let model = picked_model.clone();
+            async move {
+                sleep(Duration::from_secs(1)).await;
+                *slot.lock().unwrap() = Some(Arc::new(crate::agent::ModelSlot {
+                    model,
+                    provider: picked_provider,
+                }));
+            }
+        });
+        let (tx, _rx) = unbounded_channel();
+        let result = stream_with_retry(
+            StreamRequest {
+                provider: &first,
+                model: &Model::from_spec(FIRST).unwrap(),
+                messages: &transcript(),
+                system: "",
+                tools: &json!([]),
+                opts: RequestOptions::default(),
+                output_budget: OutputBudget::Planned(TURN_BUDGET),
+                session_id: None,
+                retry: RetryPolicy {
+                    base_delay: Duration::from_secs(60),
+                    max_delay: Duration::from_secs(120),
+                    ..RetryPolicy::default()
+                },
+                live_model: Some(&*live),
+            },
+            None,
+            &EventSender::new(tx, 0),
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.model.spec(), PICKED);
+        assert!(
+            result.provider.is_some(),
+            "the answer names the picked provider"
+        );
+        assert_eq!(
+            *first.requests.lock().unwrap(),
+            1,
+            "the old provider answered only the first attempt"
+        );
+        let requests = picked_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model, picked_model.id);
+    }
+
     /// A race wakes from whichever side gets there first, so racing the token
     /// against the request still sent it about half the time. `race` checks the
     /// token before it polls at all.
@@ -897,6 +1053,7 @@ mod tests {
                 output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
                 retry: RetryPolicy::default(),
+                live_model: None,
             },
             None,
             &EventSender::new(tx, 0),

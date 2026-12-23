@@ -36,6 +36,8 @@ pub(super) enum Step {
     Hang,
     /// The provider fails; the run must settle `failed`.
     Fail(&'static str),
+    /// The provider answers with this API status (a 429, a 500).
+    Api(u16),
     /// The provider drops the request: the stream ends without an answer and
     /// without anything asking for it, the way a lost connection does.
     Drop,
@@ -159,6 +161,7 @@ impl Provider for Script {
                 Step::Fail(message) => Err(AgentError::Config {
                     message: message.to_owned(),
                 }),
+                Step::Api(status) => Err(AgentError::api(status, "the request was refused")),
                 Step::Drop => Err(AgentError::Cancelled),
                 Step::Block(release) => {
                     // A blocking wait, on purpose: the runner is stuck inside
@@ -457,6 +460,43 @@ async fn set_model_moves_the_next_turn_to_the_picked_slot() {
         script.requests(CHILD),
         1,
         "the spawn provider answers no more turns once the run moved"
+    );
+}
+
+/// A model picked while the run is waiting out a retry goes out on the picked
+/// provider for the attempt that was still to come: the old provider's quota
+/// is not the picked one's to wait for.
+#[tokio::test(start_paused = true)]
+async fn a_pick_during_a_retry_moves_the_next_attempt_to_the_picked_provider() {
+    const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    let script = Script::new(vec![(CHILD, vec![Step::Api(429)])]);
+    let mut rig = rig(&script);
+    rig.ctx.timeouts.retry = maki_providers::retry::RetryPolicy {
+        base_delay: Duration::from_secs(60),
+        max_delay: Duration::from_secs(120),
+        ..maki_providers::retry::RetryPolicy::default()
+    };
+    let ack = spawn(&rig, CHILD, json!({})).await;
+    await_requests(&script, CHILD, 1).await;
+
+    let picked = crate::test_support::MockProvider::new(vec![reply("picked answer")]);
+    let picked_requests = Arc::clone(&picked.requests);
+    let model = Model::from_spec(PICKED_MODEL).unwrap();
+    let slot = Arc::new(ModelSlot {
+        model: model.clone(),
+        provider: Arc::new(picked) as Arc<dyn Provider>,
+    });
+    rig.hub.set_model(rig.hub.main(), ack.id, slot).unwrap();
+
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(view.result.unwrap().summary, "picked answer");
+    let requests = picked_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, model.id);
+    assert_eq!(
+        script.requests(CHILD),
+        1,
+        "the old provider is not asked again once the pick lands"
     );
 }
 

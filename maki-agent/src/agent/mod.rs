@@ -28,7 +28,9 @@ pub use instructions::{
 };
 #[cfg(test)]
 pub(crate) use run::testing;
-pub use run::{Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model};
+pub use run::{
+    Agent, AgentParams, AgentRunParams, LiveModelSource, ModelSlot, resolve_compaction_model,
+};
 pub use transcript::{
     NEWER_FORMAT, SessionExport, Transcript, TranscriptError, check_messages, resolve_given,
 };

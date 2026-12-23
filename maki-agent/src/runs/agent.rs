@@ -928,6 +928,7 @@ impl Driver {
                 },
                 None => launch.params.clone(),
             };
+            let live = Arc::clone(&self.run);
             let mut agent = Agent::new(
                 params,
                 AgentRunParams {
@@ -942,7 +943,8 @@ impl Driver {
             .with_cancel(token)
             .with_user_response_rx(self.run.broker.receiver())
             .with_mcp(launch.mcp.clone())
-            .with_local_tools(Arc::clone(&launch.local_tools));
+            .with_local_tools(Arc::clone(&launch.local_tools))
+            .with_live_model(Arc::new(move || live.model_override()));
             let run = agent.run(input);
             let forward = async {
                 loop {
