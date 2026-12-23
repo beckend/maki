@@ -463,7 +463,7 @@ async fn set_model_moves_the_next_turn_to_the_picked_slot() {
 /// Only a live agent run takes a model pick: a finished run is refused, and
 /// so is an id the caller cannot reach.
 #[tokio::test]
-async fn set_model_refuses_runs_that_are_not_live() {
+async fn set_model_refuses_runs_that_are_not_reachable() {
     const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
     const SIBLING: &str = "SIBLING-SCRIPT";
     let script = Script::new(vec![
@@ -471,8 +471,6 @@ async fn set_model_refuses_runs_that_are_not_live() {
         (SIBLING, vec![Step::Reply(reply("other"))]),
     ]);
     let rig = rig(&script);
-    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
-    settle(&rig, ack.id).await;
     let sibling = spawn(&rig, SIBLING, json!({})).await;
     settle(&rig, sibling.id).await;
     let slot = || {
@@ -481,10 +479,6 @@ async fn set_model_refuses_runs_that_are_not_live() {
             provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
         })
     };
-    assert!(matches!(
-        rig.hub.set_model(rig.hub.main(), ack.id, slot()),
-        Err(UnitError::RecipientTerminal)
-    ));
     let unknown = UnitId(MakiId::generate());
     assert!(matches!(
         rig.hub.set_model(rig.hub.main(), unknown, slot()),
@@ -492,10 +486,10 @@ async fn set_model_refuses_runs_that_are_not_live() {
     ));
     assert!(
         matches!(
-            rig.hub.set_model(sibling.id, ack.id, slot()),
+            rig.hub.set_model(sibling.id, rig.hub.main(), slot()),
             Err(UnitError::NotReachable)
         ),
-        "a sibling cannot point another run at a model"
+        "a sibling cannot point a run it does not own at a model"
     );
 }
 
@@ -2776,6 +2770,36 @@ mod revive {
         );
     }
 
+    /// A finished run takes the pick too: the tab of a killed subagent is
+    /// where the user re-points it, and the revive comes back on the picked
+    /// model.
+    #[tokio::test]
+    async fn a_finished_run_takes_a_pick_for_its_revive() {
+        const PICKED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+        let script = Script::new(vec![(CHILD, vec![Step::Reply(reply("done"))])]);
+        let (rig, _dir) = journaled(&script, UnitLimits::default());
+        let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+        settle(&rig, ack.id).await;
+        let slot = Arc::new(ModelSlot {
+            model: Model::from_spec(PICKED_MODEL).unwrap(),
+            provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
+        });
+        rig.hub
+            .set_model(rig.hub.main(), ack.id, Arc::clone(&slot))
+            .unwrap();
+        let spec = match &rig.hub.table().units.get(&ack.id).unwrap().kind {
+            UnitKind::Agent(spec) => spec.clone(),
+            UnitKind::Shell(_) => panic!("an agent run"),
+        };
+        assert_eq!(spec.model.as_deref(), Some(PICKED_MODEL));
+        let plan = rig
+            .hub
+            .revive_plan(rig.hub.main(), ack.id)
+            .unwrap()
+            .expect("the finished run is revivable");
+        assert_eq!(plan.spec.model.as_deref(), Some(PICKED_MODEL));
+    }
+
     /// A model picked in a run's tab is the run's model for good: it rides
     /// the journal, so a revive after a restart comes back on it and the
     /// next turn's request goes there.
@@ -2788,6 +2812,9 @@ mod revive {
         let (rig, dir) = journaled(&script, UnitLimits::default());
         let ack = spawn(&rig, CHILD, json!({})).await;
         assert_eq!(settle(&rig, ack.id).await.state.label(), "idle");
+        stop(&rig, ack.id).await;
+        // The pick after the death is what the tab of a killed subagent is
+        // for: the revive comes back on it.
         let picked = Arc::new(ModelSlot {
             model: Model::from_spec(PICKED_MODEL).unwrap(),
             provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
@@ -2798,7 +2825,6 @@ mod revive {
             UnitKind::Shell(_) => panic!("an agent run"),
         };
         assert_eq!(spec.model.as_deref(), Some(PICKED_MODEL));
-        stop(&rig, ack.id).await;
         rig.hub.journal.get().unwrap().flush();
         // Drop the hub (and the journal lock) while keeping the journal
         // files: the temp dir goes with the rig, and the context holds a hub

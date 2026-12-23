@@ -2234,9 +2234,10 @@ impl UnitHub {
 }
 
 impl UnitHub {
-    /// Points a live agent run at another model for its next turns. The turn
-    /// in flight keeps the model it started on: the run reads the pick when
-    /// it builds the next one. The pick is the run's model from here on: it
+    /// Points an agent run at another model for its next turns. The turn in
+    /// flight keeps the model it started on: the run reads the pick when it
+    /// builds the next one. A finished run takes the pick too — it is what a
+    /// revive comes back on. The pick is the run's model from here on: it
     /// rides the unit's spec and the journal, so a revive after this process
     /// is gone comes back on it too.
     pub fn set_model(
@@ -2249,17 +2250,23 @@ impl UnitHub {
         if !self.is_below(&table, caller, id) {
             return Err(UnitError::NotReachable);
         }
-        let unit = table.units.get_mut(&id).ok_or(UnitError::UnknownRun)?;
-        if unit.state.is_done() {
-            return Err(UnitError::RecipientTerminal);
-        }
+        let unit = if table.units.contains_key(&id) {
+            table.units.get_mut(&id)
+        } else {
+            table.tombstones.get_mut(&id)
+        };
+        let unit = unit.ok_or(UnitError::UnknownRun)?;
         let handle = unit.handle.to_string();
-        if let UnitKind::Agent(spec) = &mut unit.kind {
-            spec.model = Some(slot.model.spec());
-        }
-        let run = table.agents.get(&id).ok_or(UnitError::NotAgent)?;
         let model = slot.model.spec();
-        run.set_model(slot);
+        match &mut unit.kind {
+            UnitKind::Agent(spec) => spec.model = Some(model.clone()),
+            UnitKind::Shell(_) => return Err(UnitError::NotAgent),
+        }
+        // A finished run has no driver to tell; its revive builds the launch
+        // from the spec above. A live one reads the override next turn.
+        if let Some(run) = table.agents.get(&id) {
+            run.set_model(Arc::clone(&slot));
+        }
         self.jot(maki_storage::runs::JournalRecord::Model(ModelRec {
             handle,
             model,

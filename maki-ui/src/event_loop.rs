@@ -2739,11 +2739,14 @@ impl<'t> EventLoop<'t> {
         match changed {
             Ok(()) => rt.app.run_model_picked(&pick.handle, &spec),
             Err(UnitError::UnknownRun | UnitError::NotReachable | UnitError::RecipientTerminal) => {
+                warn!(handle = %pick.handle, spec = %spec, "run model pick failed: the run is not live");
                 rt.app.flash(RUN_NOT_LIVE.into())
             }
-            Err(e) => rt
-                .app
-                .flash(format!("Could not change the run's model: {e}")),
+            Err(e) => {
+                warn!(handle = %pick.handle, spec = %spec, error = %e, "run model pick failed");
+                rt.app
+                    .flash(format!("Could not change the run's model: {e}"));
+            }
         }
     }
 
