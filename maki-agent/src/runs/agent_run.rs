@@ -2859,6 +2859,29 @@ mod revive {
             launch.model_spec, PICKED_MODEL,
             "the revived run starts on the model picked before the restart"
         );
+
+        // The run came back as a tombstone, and the tab of a dead run is
+        // where the user re-points it: that pick lands too, and the revive
+        // comes back on it.
+        const PICKED_AFTER: &str = "anthropic/claude-haiku-4-5";
+        let slot_after = Arc::new(ModelSlot {
+            model: Model::from_spec(PICKED_AFTER).unwrap(),
+            provider: Arc::new(crate::test_support::MockProvider::new(vec![])),
+        });
+        rig2.hub
+            .set_model(rig2.hub.main(), id, Arc::clone(&slot_after))
+            .unwrap();
+        let plan = rig2
+            .hub
+            .revive_plan(rig2.hub.main(), id)
+            .unwrap()
+            .expect("the tombstoned run is still revivable");
+        assert_eq!(plan.spec.model.as_deref(), Some(PICKED_AFTER));
+        let launch = AgentLaunch::prepare(&rig2.ctx, &plan.spec).await.unwrap();
+        assert_eq!(
+            launch.model_spec, PICKED_AFTER,
+            "a pick on a tombstoned run is what its revive comes back on"
+        );
     }
 
     /// A run the journal already knows takes the model the session kept: a

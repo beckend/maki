@@ -2247,7 +2247,11 @@ impl UnitHub {
         slot: Arc<ModelSlot>,
     ) -> Result<(), UnitError> {
         let mut table = self.table();
-        if !self.is_below(&table, caller, id) {
+        // A tombstone is not in `units`, so `is_below` cannot see it: the
+        // host's own pick still reaches it.
+        if !self.is_below(&table, caller, id)
+            && !(caller == self.main && table.tombstones.contains_key(&id))
+        {
             return Err(UnitError::NotReachable);
         }
         let unit = if table.units.contains_key(&id) {
