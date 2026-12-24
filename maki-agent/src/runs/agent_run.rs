@@ -721,6 +721,64 @@ async fn a_subagent_with_a_live_process_does_not_end() {
     );
 }
 
+/// A run bound to its call ends at its own turn even with a process running:
+/// its caller is blocked waiting for the result, and the turn's end stops the
+/// run anyway, so parking would only make the call come back early with a
+/// partial answer.
+#[tokio::test]
+async fn a_bound_subagent_with_a_live_process_still_ends() {
+    // The process runs until the test opens its gate, which it never does.
+    let gate_dir = TempDir::new().unwrap();
+    let gate = gate_dir.path().join("gate");
+    let spawn_proc = tool_use(
+        "t1",
+        "spawn",
+        json!({
+            "kind": "shell",
+            "description": "proc",
+            "command": format!("while [ ! -e {} ]; do sleep 0.02; done", gate.display()),
+        }),
+    );
+    let script = Script::new(vec![(
+        CHILD,
+        vec![Step::Reply(spawn_proc), Step::Reply(reply("done"))],
+    )]);
+    let rig = rig(&script);
+    let mut req = agent_req(CHILD, json!({"one_shot": true}));
+    req.bound_to_caller = true;
+    let ack = spawn_as(&rig, rig.hub.main(), req).await;
+    await_requests(&script, CHILD, 2).await;
+    let kids = rig.hub.list(ack.id, Scope::Children);
+    assert_eq!(kids.len(), 1, "the subagent spawned one process");
+    let proc = kids[0].id;
+
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(
+        done_reason(&view),
+        DoneReason::Completed,
+        "a bound run ends at its turn"
+    );
+    let view = settle(&rig, proc).await;
+    assert!(
+        view.state.is_done(),
+        "the caller's turn end stops the process: {:?}",
+        view.state
+    );
+    assert!(
+        rig.hub.claim_main_wake(),
+        "the parent is told the bound subagent ended"
+    );
+    // The stop above is a cascade, but the process was already a child of a
+    // done run: make sure nothing is left running behind the test.
+    rig.hub.stop(rig.hub.main(), &[proc], StopOpts::default());
+    let view = settle(&rig, proc).await;
+    assert!(
+        view.state.is_done(),
+        "the process is gone: {:?}",
+        view.state
+    );
+}
+
 /// A subagent with no process of its own still ends its turn and tells its
 /// parent so.
 #[tokio::test]

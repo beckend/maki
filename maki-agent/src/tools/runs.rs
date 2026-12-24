@@ -95,6 +95,10 @@ pub async fn host_spawn_bound(ctx: &ToolContext, input: Value) -> Result<HostSpa
     let value = host_input(Which::Spawn, input)?;
     let mut req: SpawnRequest = serde_json::from_value(value).map_err(|e| e.to_string())?;
     req.origin_tool_use_id = ctx.tool_use_id.as_deref().map(Arc::from);
+    // The run belongs to the call, so its driver ends it at its own turn
+    // instead of parking on the processes it spawned: the caller is blocked
+    // waiting for the result.
+    req.bound_to_caller = true;
     let ack = spawn_ack(runs, ctx, req).await?;
     stop_with_caller(runs, ctx, ack.id);
     Ok(HostSpawn {

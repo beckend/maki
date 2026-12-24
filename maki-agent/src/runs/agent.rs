@@ -396,6 +396,11 @@ pub(super) struct AgentRun {
     #[cfg(test)]
     pub(super) pauses: Mutex<std::collections::HashMap<&'static str, PauseHook>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Whether the run belongs to the call that started it, and dies with
+    /// that call's turn. A bound run does not park on the processes it
+    /// spawned: its caller is blocked waiting for its result, and the turn's
+    /// end stops the run anyway.
+    bound_to_caller: bool,
 }
 
 /// Reached signal out, release signal in.
@@ -408,6 +413,7 @@ impl AgentRun {
         info: SubagentInfo,
         broker: Arc<PermissionBroker>,
         max_message_bytes: usize,
+        bound_to_caller: bool,
     ) -> Arc<Self> {
         let (trigger, token) = root.child();
         Arc::new(Self {
@@ -423,6 +429,7 @@ impl AgentRun {
             #[cfg(test)]
             pauses: Mutex::default(),
             task: Mutex::new(None),
+            bound_to_caller,
         })
     }
 
@@ -771,9 +778,12 @@ impl Driver {
                     // their report starts another turn. So they keep running
                     // and the run parks, the way the main session parks, and
                     // the parent is not told the run ended, because it has
-                    // not.
+                    // not. A run bound to its call is the exception: its
+                    // caller is blocked waiting for the result, and the
+                    // turn's end stops the run anyway, so parking would only
+                    // make the call come back early with a partial answer.
                     let live = self.has_live_children();
-                    if live && spec.one_shot {
+                    if live && spec.one_shot && !self.run.bound_to_caller {
                         match self.park(result, false).await {
                             Parked::Again(text) => message = text,
                             Parked::Stopped => return,

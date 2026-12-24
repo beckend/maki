@@ -327,6 +327,7 @@ impl UnitHub {
             info,
             broker,
             self.limits.max_message_bytes as usize,
+            false,
         );
         table.agents.insert(id, Arc::clone(&run));
         table.pool.request(id, false);

@@ -479,6 +479,11 @@ pub struct SpawnRequest {
     pub notify: Option<NoticePolicy>,
     #[serde(skip)]
     pub origin_tool_use_id: Option<Arc<str>>,
+    /// Set by a host whose run belongs to the call, so the run dies with the
+    /// call's turn instead of outliving it. Not a tool field: `spawn` never
+    /// sees it.
+    #[serde(skip)]
+    pub bound_to_caller: bool,
 }
 
 impl SpawnRequest {
@@ -1083,6 +1088,8 @@ impl UnitHub {
             None => default_timeout.clamp(1, ceiling),
         };
         req.timeout_secs = Some(asked);
+        // Taken before `into_kind` consumes the request.
+        let bound_to_caller = req.bound_to_caller;
         let mut kind = req.into_kind()?;
         // The concrete model the run starts on is part of what it is: a
         // revive (in this process or the next) comes back on it, not on
@@ -1267,6 +1274,7 @@ impl UnitHub {
                     info,
                     broker,
                     self.limits.max_message_bytes as usize,
+                    bound_to_caller,
                 );
                 table.agents.insert(id, Arc::clone(&run));
                 Some((spec, launch, run))
