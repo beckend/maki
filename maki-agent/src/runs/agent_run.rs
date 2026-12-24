@@ -324,6 +324,20 @@ pub(super) async fn settle(rig: &Rig, id: UnitId) -> UnitView {
     views.into_iter().next().unwrap()
 }
 
+/// Waits until the run is `Done`. A run that still has a process running
+/// parks first, so a wait for it comes back early.
+pub(super) async fn done(rig: &Rig, id: UnitId) -> UnitView {
+    for _ in 0..50_000_000u64 {
+        if let Some(view) = rig.hub.get(id)
+            && view.state.is_done()
+        {
+            return view;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the run never finished");
+}
+
 /// Until the scripted provider has been asked `n` times; bounded, no sleeps.
 pub(super) async fn await_requests(script: &Script, route: &str, n: usize) {
     for _ in 0..50_000_000u64 {
@@ -646,6 +660,80 @@ async fn one_shot_completes() {
         UnitState::Done(t) => assert_eq!(t.result.summary, "all done"),
         _ => unreachable!(),
     }
+}
+
+/// A subagent that ends its turn while a process it spawned is still running
+/// has not ended: the process keeps running, the parent is not told the
+/// subagent ended, and the process's report starts another turn of the
+/// subagent, the way it does for the main session.
+#[tokio::test]
+async fn a_subagent_with_a_live_process_does_not_end() {
+    // The process runs until the test opens its gate.
+    let gate_dir = TempDir::new().unwrap();
+    let gate = gate_dir.path().join("gate");
+    let spawn_proc = tool_use(
+        "t1",
+        "spawn",
+        json!({
+            "kind": "shell",
+            "description": "proc",
+            "command": format!("while [ ! -e {} ]; do sleep 0.02; done", gate.display()),
+        }),
+    );
+    let script = Script::new(vec![(
+        CHILD,
+        vec![
+            Step::Reply(spawn_proc),
+            Step::Reply(reply("done")),
+            Step::Reply(reply("after")),
+        ],
+    )]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+    // The second request means the spawn call has returned.
+    await_requests(&script, CHILD, 2).await;
+    let kids = rig.hub.list(ack.id, Scope::Children);
+    assert_eq!(kids.len(), 1, "the subagent spawned one process");
+    let proc = kids[0].id;
+
+    // The turn ended with the process still running, so the subagent parks
+    // instead of ending.
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(view.state.label(), "idle", "the subagent did not end");
+    assert!(
+        !rig.hub.get(proc).unwrap().state.is_done(),
+        "the process keeps running: {:?}",
+        rig.hub.get(proc).unwrap().state
+    );
+    assert!(
+        !rig.hub.claim_main_wake(),
+        "the parent is not told the subagent ended"
+    );
+
+    // The process reports back, and the report starts another turn.
+    std::fs::write(&gate, "").unwrap();
+    await_requests(&script, CHILD, 3).await;
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(done_reason(&view), DoneReason::Completed);
+    assert!(
+        rig.hub.claim_main_wake(),
+        "the parent learns the subagent ended, once it did"
+    );
+}
+
+/// A subagent with no process of its own still ends its turn and tells its
+/// parent so.
+#[tokio::test]
+async fn a_subagent_without_a_live_process_ends_and_says_so() {
+    let script = Script::new(vec![(CHILD, vec![Step::Reply(reply("done"))])]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(done_reason(&view), DoneReason::Completed);
+    assert!(
+        rig.hub.claim_main_wake(),
+        "the child's end wakes the parent"
+    );
 }
 
 #[tokio::test]
@@ -2290,6 +2378,8 @@ mod perm {
                 vec![
                     Step::Reply(shell_call("t1", "true")),
                     Step::Reply(reply("a")),
+                    // A's process reports back, so A takes another turn.
+                    Step::Reply(reply("a2")),
                 ],
             ),
             ("BBB", vec![Step::Gate(gate_b, reply("b"))]),
@@ -2328,13 +2418,19 @@ mod perm {
         // C may run once A is done, but never ahead of A's second request.
         let order = script.order();
         let first_c = order.iter().position(|r| r == "CCC");
-        let second_a = order.iter().rposition(|r| r == "AAA").unwrap();
+        let a_requests: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| *r == "AAA")
+            .map(|(i, _)| i)
+            .collect();
+        let second_a = a_requests[1];
         assert!(
             first_c.is_none_or(|c| c > second_a),
             "A resumes before C starts: {order:?}"
         );
         for id in [a.id, b.id, c.id] {
-            assert_eq!(done_reason(&settle(&rig, id).await), DoneReason::Completed);
+            assert_eq!(done_reason(&done(&rig, id).await), DoneReason::Completed);
         }
         script.assert_slots_held();
         assert_clean(&rig, &[a.id, b.id, c.id]);

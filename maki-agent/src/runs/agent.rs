@@ -542,6 +542,14 @@ enum Settled {
     Stopped,
 }
 
+/// What a parked run does next.
+enum Parked {
+    /// The run was woken and starts another turn with this text.
+    Again(String),
+    /// The run was stopped and is finished.
+    Stopped,
+}
+
 /// Settles the run as failed if its driver unwinds, so a panic cannot pin a
 /// slot or leave the run `Running` forever. Does nothing once it is settled.
 struct SettleOnPanic {
@@ -757,34 +765,28 @@ impl Driver {
 
             self.pause("before_settle").await;
             match verdict {
-                Verdict::Idle { interrupted } if !spec.one_shot => {
-                    match self.settle(result, !interrupted) {
-                        Settled::Restart(text) => message = text,
-                        Settled::Idle => {
-                            // Not under the inbox lock `settle` held: a sweep
-                            // may stop other runs.
-                            if let Some(hub) = self.hub() {
-                                hub.sweep();
-                            }
-                            match self.idle_until_woken().await {
-                                Some(text) => message = text,
-                                None => {
-                                    self.finish(UnitDone::Killed, None, UnitResult::default())
-                                        .await;
-                                    return;
-                                }
-                            }
+                Verdict::Idle { interrupted } => {
+                    // Work still running below this run means the run has not
+                    // ended: the processes it spawned report back to it, and
+                    // their report starts another turn. So they keep running
+                    // and the run parks, the way the main session parks, and
+                    // the parent is not told the run ended, because it has
+                    // not.
+                    let live = self.has_live_children();
+                    if live && spec.one_shot {
+                        match self.park(result, false).await {
+                            Parked::Again(text) => message = text,
+                            Parked::Stopped => return,
                         }
-                        Settled::Stopped => {
-                            self.finish(UnitDone::Killed, None, UnitResult::default())
-                                .await;
-                            return;
+                    } else if !spec.one_shot {
+                        match self.park(result, !interrupted).await {
+                            Parked::Again(text) => message = text,
+                            Parked::Stopped => return,
                         }
+                    } else {
+                        self.finish(UnitDone::Completed, None, result).await;
+                        return;
                     }
-                }
-                Verdict::Idle { .. } => {
-                    self.finish(UnitDone::Completed, None, result).await;
-                    return;
                 }
                 Verdict::Done(reason, detail) => {
                     self.finish(reason, detail, result).await;
@@ -830,6 +832,40 @@ impl Driver {
     /// wait in `staged` and move into the history's landed list.
     fn delivered(&self, items: &[InboxItem]) {
         lock(&self.staged).extend(items.iter().cloned());
+    }
+
+    /// Whether work this run started is still running below it.
+    fn has_live_children(&self) -> bool {
+        self.hub().is_some_and(|hub| hub.has_live_children(self.id))
+    }
+
+    /// Goes `Idle` and waits for something to wake the run. `notify` tells
+    /// the owner the run finished its turn; a run that still has work below
+    /// it passes `false`, because it has not finished.
+    async fn park(&self, result: UnitResult, notify: bool) -> Parked {
+        match self.settle(result, notify) {
+            Settled::Restart(text) => Parked::Again(text),
+            Settled::Idle => {
+                // Not under the inbox lock `settle` held: a sweep may stop
+                // other runs.
+                if let Some(hub) = self.hub() {
+                    hub.sweep();
+                }
+                match self.idle_until_woken().await {
+                    Some(text) => Parked::Again(text),
+                    None => {
+                        self.finish(UnitDone::Killed, None, UnitResult::default())
+                            .await;
+                        Parked::Stopped
+                    }
+                }
+            }
+            Settled::Stopped => {
+                self.finish(UnitDone::Killed, None, UnitResult::default())
+                    .await;
+                Parked::Stopped
+            }
+        }
     }
 
     async fn idle_until_woken(&self) -> Option<String> {

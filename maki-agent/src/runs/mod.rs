@@ -1487,6 +1487,13 @@ impl UnitHub {
         }
     }
 
+    /// Whether work this run started is still running below it. A run with
+    /// live children has not ended: they report back to it, and their report
+    /// starts another turn.
+    pub(crate) fn has_live_children(&self, id: UnitId) -> bool {
+        self.table().live_children(id) > 0
+    }
+
     /// A run that ends has no owner left for its children: stop them all,
     /// without a notice.
     pub(crate) fn stop_children(self: &Arc<Self>, parent: UnitId) {

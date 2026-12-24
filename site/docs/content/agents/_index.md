@@ -25,6 +25,8 @@ maki.config.agent.runs.enabled = true
 
 A run that finishes leaves a notice for `main`. A notice can wake `main` (when the agent is idle) or wait quietly for its next turn.
 
+A subagent that ends its turn while a process it spawned is still running has not ended: the process keeps running, its report comes back to the subagent, and that report starts another turn of the subagent. The parent hears nothing until the subagent really ends, which is when it has no process of its own running. The main session works the same way: a process it started outlives its turn and reports back to it.
+
 ## In the terminal
 
 - `/runs` lists every run as a tree with its state and age. Enter on an agent focuses its tab. Enter on a shell run opens a log viewer.
