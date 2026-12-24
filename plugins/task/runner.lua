@@ -7,6 +7,8 @@
 -- owns structured output and subagent concurrency. Rust exposes primitives only
 -- (`maki.agent.session`, `maki.json.schema_validator`, `maki.async.semaphore`).
 
+local ToolView = require("maki.tool_view")
+
 local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
@@ -23,6 +25,13 @@ local NUDGE_MISSING =
 local NUDGE_SUMMARY =
   "You finished your work but did not provide a summary. Reply with a concise summary of what you did and found."
 local ASSIGNED_MODEL_CONTEXT = "model `%s`, assigned to the %s tier: "
+-- How `:prompt()` words a stop: "stopped by user" or "stopped by parent agent".
+local HOST_STOP = "stopped by "
+local INTERRUPTED_FMT = "sub-agent interrupted: %s"
+local ERROR_FMT = "sub-agent error: %s"
+-- The reason keeps a line of its own, so the failure body can lift it out
+-- and show it last, where a batch board looks.
+local PARTIAL_LABEL = "\nPartial output:\n"
 local INVALID_INPUT_PREFIX =
   "Input does not match the required schema. Fix the errors and call structured_output again:\n"
 
@@ -33,11 +42,16 @@ local Runner = {}
 
 local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
+  keep_days = {
+    default = 7,
+    min = -1,
+    desc = "Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever.",
+  },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
-    default = 4,
+    default = 3,
     min = 1,
-    desc = "Lines of recent calls and live activity the card shows while the subagent runs, at most 12.",
+    desc = "Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12.",
   },
   allow_background = {
     default = true,
@@ -46,6 +60,10 @@ local opts = maki.api.register_options({
   allow_model = {
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
+  },
+  allow_model_tier = {
+    default = true,
+    desc = "Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names.",
   },
   default_tier = {
     type = "string",
@@ -74,17 +92,11 @@ local schema = {
     },
     resume = {
       type = "string",
-      description = "Failed task id. Reuses the original input and tool results.",
+      description = "Failed, interrupted or lost task id. Reuses the original input and tool results.",
     },
     subagent_type = {
       type = "string",
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
-    },
-    model_tier = {
-      type = "string",
-      description = "Model tier (optional, omit to use "
-        .. tier_when_omitted
-        .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
@@ -101,39 +113,54 @@ local schema = {
   },
 }
 
+if opts.allow_model_tier then
+  schema.properties.model_tier = {
+    type = "string",
+    description = "Model tier (optional, omit to use "
+      .. tier_when_omitted
+      .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
+  }
+end
+
 -- Only advertise `model` when the plugin opts in: it costs tokens in every
 -- task schema, and an off-by-default flag keeps the common path lean.
 if opts.allow_model then
+  local tier_note = opts.allow_model_tier and " Overrides model_tier." or ""
   schema.properties.model = {
     type = "string",
-    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess. Overrides model_tier.',
+    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess.' .. tier_note,
   }
 end
 
 if opts.allow_background then
   schema.properties.background = {
     type = "boolean",
-    description = "Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
+    description = "Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   }
 end
 
 Runner.allow_background = opts.allow_background
 Runner.allow_model = opts.allow_model
+Runner.allow_model_tier = opts.allow_model_tier
+Runner.default_tier = opts.default_tier
+Runner.keep_days = opts.keep_days
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
 Runner.schema = schema
 local slots = maki.async.semaphore(opts.max_concurrent)
 
 -- {on_wait} runs only when every slot is taken, right before the call parks
--- for one.
+-- for one. A cancel there raises a bare traceback, so it becomes nil: the prompt
+-- that follows fails at once and says who cancelled.
 function Runner.acquire_slot(on_wait)
   local permit = slots:try_acquire()
   if permit then
     return permit
   end
   on_wait()
-  return slots:acquire()
+  local ok, queued = pcall(slots.acquire, slots)
+  return ok and queued or nil
 end
 
 -- The native path in `init.lua` answers with the same wording, so the text
@@ -176,7 +203,7 @@ function Runner.prepare(input, ctx)
   end
 
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier or opts.default_tier,
+    tier = opts.allow_model_tier and input.model_tier or opts.default_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then
@@ -262,16 +289,16 @@ function Runner.run(sess, prepared, card)
   end
 
   if err then
-    err = prepared.error_context .. err
+    -- A stop is someone's choice, not the model's fault, so it names no model.
+    local reason
+    if err:sub(1, #HOST_STOP) == HOST_STOP then
+      reason = ToolView.STOPPED_LEAD .. err:sub(#HOST_STOP + 1)
+    else
+      reason = (result and INTERRUPTED_FMT or ERROR_FMT):format(prepared.error_context .. err)
+    end
     -- A result alongside the error means the run was cut short after
     -- streaming some text, and half a transcript beats a bare error.
-    if result then
-      return {
-        llm_output = "sub-agent interrupted (" .. err .. "). Partial output:\n" .. result.text,
-        is_error = true,
-      }
-    end
-    return { llm_output = "sub-agent error: " .. err, is_error = true }
+    return { llm_output = result and reason .. PARTIAL_LABEL .. result.text or reason, is_error = true }
   end
   if capture and not capture.value then
     local msg = capture.last_errors and (STRUCTURED_INVALID_ERROR .. ":\n" .. capture.last_errors)
@@ -281,7 +308,8 @@ function Runner.run(sess, prepared, card)
   if not capture and result.text == "" then
     return { llm_output = SUMMARY_MISSING_ERROR, is_error = true }
   end
-  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" }
+  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" },
+    Runner.live and result.stats or nil
 end
 
 return Runner

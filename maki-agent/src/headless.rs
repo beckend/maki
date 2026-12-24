@@ -11,9 +11,11 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
+use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::SessionClaim;
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim};
+use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -318,11 +320,15 @@ impl WakeSink for ChannelWake {
 
 /// A turn that only delivers what a run left behind.
 fn blank_turn(defaults: SessionDefaults, mode: AgentMode) -> AgentInput {
+    // No model spec: the turn runs on whatever model the session holds, and
+    // the host cannot name it here, so the session's own defaults decide the
+    // level.
     AgentInput::from_defaults(
         String::new(),
         mode,
         Vec::new(),
         defaults,
+        "",
         InputSource::Headless,
     )
 }
@@ -627,6 +633,9 @@ pub struct InteractiveParams {
     pub excluded_tools: Vec<&'static str>,
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
+    /// Where the session is stored, so its usage ledger goes beside its
+    /// transcript.
+    pub state_dir: StateDir,
     pub resumed: Resumed,
     /// The right to write [`Self::resumed`]'s session, taken before its
     /// transcript was read, in the dir it was read from.
@@ -883,7 +892,12 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         params
             .config
             .max_budget_usd
-            .map_or_else(RunLedger::default, RunLedger::capped),
+            .map_or_else(RunLedger::default, RunLedger::capped)
+            .with_usage(Some(Arc::new(UsageLog::new(
+                params.state_dir.path().join(SESSIONS_DIR),
+                params.claim.id(),
+                Arc::new(ArcSwap::from_pointee(working_dir.clone())),
+            )))),
     );
     let track_spend = Arc::clone(&spend);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
@@ -1306,6 +1320,9 @@ mod tests {
     const PROMPT: &str = "start the build";
     const PLAN_PATH: &str = "/project/plan.md";
     const CWD: &str = "/project";
+    /// A spec no `provider.models` key matches, so these inputs take the level
+    /// the config states.
+    const NO_MODEL: &str = "";
     const LONG_WAIT: Duration = Duration::from_secs(3600);
     const WAITS_FOR_WORK: &str = "the keep-alive must wait while a receipt is outstanding";
     const ENDS_WHEN_IDLE: &str = "nothing out and nothing woke: the session may end";
@@ -1683,6 +1700,7 @@ mod tests {
             excluded_tools: Vec::new(),
             mcp_handle: None,
             initial_wd: tmp.path().to_path_buf(),
+            state_dir: dir.clone(),
             resumed,
             claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
             yolo: false,
@@ -2442,6 +2460,7 @@ mod tests {
             mode,
             Vec::new(),
             SessionDefaults::default(),
+            NO_MODEL,
             InputSource::Headless,
         )
     }

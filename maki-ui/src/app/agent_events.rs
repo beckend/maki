@@ -9,6 +9,7 @@ use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
     RESTORE_RUN_ID,
 };
+use crate::app::session::tool_ids;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::components::permission_prompt::ProjectAnswers;
@@ -283,9 +284,7 @@ impl App {
             }
             self.state
                 .session_mut()
-                .set_subagent_messages(tool_use_id, messages, |m| {
-                    m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-                });
+                .set_subagent_messages(tool_use_id, messages, tool_ids);
             return None;
         }
 
@@ -563,20 +562,15 @@ impl App {
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
             // The row sits in the main chat, so its parent runs the session
             // model, and only another model is worth naming.
-            if let Some(model) = &subagent.model
-                && *model != self.state.model.spec()
+            if let Some(label) = subagent
+                .model
+                .as_deref()
+                .and_then(|model| self.state.model.subagent_label(model))
             {
-                self.chats[MAIN_CHAT].update_tool_model(id, model);
+                self.chats[MAIN_CHAT].update_tool_model(id, label);
             }
         }
-        let mut chat = Chat::new(
-            self.state.session.id,
-            Some(id),
-            subagent.name.clone(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        let mut chat = self.new_chat(Some(id), subagent.name.clone());
         chat.plugin = plugin.clone();
         chat.clock = Some(TaskClock::start());
         fill_missing_subagent_info(&mut chat, subagent);

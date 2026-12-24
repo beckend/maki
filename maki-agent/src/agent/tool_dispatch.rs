@@ -925,18 +925,19 @@ async fn run_native_tool(
         return done_error(reason);
     }
 
-    let header_result = invocation.start_header().await;
-    let start = ToolStartEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
-        annotation: invocation.start_annotation(),
-        input: None,
-        raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
-    };
     if origin.is_model() {
+        let (summary, render_header, compact_header) = invocation.start_header().await.into_parts();
+        let start = ToolStartEvent {
+            id: id.clone(),
+            tool: Arc::clone(&tool_id),
+            summary,
+            render_header,
+            annotation: invocation.start_annotation(),
+            input: None,
+            raw_input: Some(input.clone()),
+            output: invocation.start_output(ctx),
+            compact_header,
+        };
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
     }
 
@@ -1070,6 +1071,7 @@ fn emit_raw_start(
         input: None,
         raw_input: Some(input.clone()),
         output: None,
+        compact_header: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
@@ -1530,11 +1532,11 @@ fn classify_error(text: &str) -> &'static str {
     }
 }
 
-fn changed_lines(before: &str, after: &str) -> (u64, u64) {
+fn changed_lines(before: &str, after: &str, timeout: Duration) -> (u64, u64) {
     let mut added = 0;
     let mut removed = 0;
     let diff = similar::TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
+        .timeout(timeout)
         .diff_lines(before, after);
     for change in diff.iter_all_changes() {
         match change.tag() {
@@ -1575,7 +1577,7 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
         tool_input: tool_input.as_deref(),
     });
     if let ToolOutput::Diff { before, after, .. } = done.output.as_ref() {
-        let (added, removed) = changed_lines(before, after);
+        let (added, removed) = changed_lines(before, after, DIFF_TIMEOUT);
         maki_otel::emit::lines_of_code(added, removed);
     }
     if !done.is_error {
@@ -3884,6 +3886,8 @@ mod telemetry_tests {
 
     const BEFORE: &str = "a\nb\nc\n";
     const AFTER: &str = "a\nB\nc\nd\n";
+    /// Under `DIFF_TIMEOUT` a stalled CI runner gets the coarser counts.
+    const NO_TIMEOUT: Duration = Duration::MAX;
 
     #[test_case("operation was cancelled", ERROR_CANCELLED; "cancelled")]
     #[test_case("command timed out after 120s", ERROR_TIMEOUT; "timed_out")]
@@ -3897,8 +3901,8 @@ mod telemetry_tests {
 
     #[test]
     fn diffs_count_added_and_removed_lines() {
-        assert_eq!(changed_lines(BEFORE, AFTER), (2, 1));
-        assert_eq!(changed_lines(BEFORE, BEFORE), (0, 0));
+        assert_eq!(changed_lines(BEFORE, AFTER, NO_TIMEOUT), (2, 1));
+        assert_eq!(changed_lines(BEFORE, BEFORE, NO_TIMEOUT), (0, 0));
     }
 }
 

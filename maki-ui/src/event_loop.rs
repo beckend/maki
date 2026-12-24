@@ -33,7 +33,7 @@ use maki_agent::{
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
-use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, UiConfig};
+use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -53,7 +53,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SESSIONS_DIR, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -64,6 +64,7 @@ use tokio::time::timeout;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
+use crate::agent::UsageSite;
 use crate::agent::model_slots::Landed;
 use crate::agent::{
     AgentDeps, AgentHandles, ModelSlot, ModelSlots, Respawn,
@@ -87,7 +88,7 @@ use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
-use crate::repaint::{Dirty, IDLE_POLL};
+use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
@@ -138,6 +139,8 @@ pub struct EventLoopParams {
     pub storage: StateDir,
     pub config: AgentConfig,
     pub ui_config: UiConfig,
+    /// What the config asks a new session to run with.
+    pub session_defaults: SessionDefaults,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
     pub max_log_bytes: u64,
@@ -496,6 +499,7 @@ struct SpawnCtx {
     storage: StateDir,
     config: AgentConfig,
     ui_config: UiConfig,
+    session_defaults: SessionDefaults,
     input_history_size: usize,
     /// Prototype only: every runtime forks its own manager so session rules
     /// stay per-session. `App::new` then restates the fork from the session's
@@ -549,6 +553,10 @@ impl SpawnCtx {
                 timeouts: self.timeouts,
                 model_policy: Arc::clone(&self.model_policy),
                 host_prompt: Arc::clone(&self.host_prompt),
+                usage: Some(UsageSite {
+                    sessions_dir: self.storage.path().join(SESSIONS_DIR),
+                    cwd: Arc::new(ArcSwap::from_pointee(session.cwd.clone())),
+                }),
             },
         );
         let mut app = App::new(
@@ -565,6 +573,7 @@ impl SpawnCtx {
             self.input_rules_reader.clone(),
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
+            self.session_defaults,
             self.input_history_size,
             permissions,
             Arc::clone(&self.custom_commands),
@@ -605,10 +614,10 @@ fn capped_slot(base: &Arc<ModelSlot>, cap: Option<u32>) -> Arc<ModelSlot> {
     )
 }
 
+/// The live provider for `slug` if any tab still serves it, else a fresh one.
 /// A plugin polling a slug needs the live instance whatever tab it is in:
 /// after a failover the original slug may only be served by a background
 /// session. Fresh providers keep headless and no-session answers consistent.
-/// The live provider for `slug` if any tab still serves it, else a fresh one.
 /// Shared by the `/usage` quota fetch and the Lua `fetch_provider_usage` reply.
 async fn resolve_provider_for_slug(
     live: &[(Arc<str>, Arc<dyn Provider>)],
@@ -624,14 +633,19 @@ async fn resolve_provider_for_slug(
         .map_err(|e| e.user_message())
 }
 
-async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
-    let live: Vec<(Arc<str>, Arc<dyn Provider>)> = slots
-        .iter()
+fn live_providers<'a>(
+    slots: impl Iterator<Item = &'a ArcSwap<ModelSlot>>,
+) -> Vec<(Arc<str>, Arc<dyn Provider>)> {
+    slots
         .map(|slot| {
-            let slot = slot.load_full();
+            let slot = slot.load();
             (Arc::clone(&slot.model.provider), Arc::clone(&slot.provider))
         })
-        .collect();
+        .collect()
+}
+
+async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
+    let live = live_providers(slots.iter().map(|slot| &**slot));
     let provider = resolve_provider_for_slug(&live, &slug).await?;
     fetch_provider_usage(provider.as_ref(), &slug).await
 }
@@ -971,6 +985,7 @@ impl<'t> EventLoop<'t> {
             storage,
             config,
             ui_config,
+            session_defaults,
             input_history_size,
             max_log_bytes: _,
             permissions,
@@ -1040,6 +1055,7 @@ impl<'t> EventLoop<'t> {
             storage,
             config,
             ui_config,
+            session_defaults,
             input_history_size,
             permissions,
             timeouts,
@@ -1153,20 +1169,34 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        // Every streamed token of every subagent is an event, so painting per
+        // event would scale with how many of them stream. A frame owed sooner
+        // than `FRAME_BUDGET` after the last one waits out the rest, and the
+        // events meanwhile land in it. A keypress never waits.
+        let mut last_paint: Option<Instant> = None;
+        let mut input_owed = false;
         let result = loop {
             dirty |= self.tick();
             match self.drain_channels().await {
-                Ok(d) => dirty |= d,
+                Ok((d, input)) => {
+                    dirty |= d;
+                    input_owed |= input;
+                }
                 Err(e) => break Err(e),
             }
             self.checkpoint_all();
             for rt in &self.sessions {
                 rt.handles.publish_chat_settings(&rt.app);
             }
-            if dirty.take()
-                && let Err(e) = self.paint()
-            {
-                break Err(e);
+            let paint_in = last_paint.map_or(Duration::ZERO, |at| {
+                FRAME_BUDGET.saturating_sub(at.elapsed())
+            });
+            if (input_owed || paint_in.is_zero()) && dirty.take() {
+                if let Err(e) = self.paint() {
+                    break Err(e);
+                }
+                last_paint = Some(Instant::now());
+                input_owed = false;
             }
 
             if let Some(i) = self.sessions.iter().position(|rt| {
@@ -1191,12 +1221,21 @@ impl<'t> EventLoop<'t> {
 
             // Sleeping a whole frame instead of a fraction of one is what
             // makes a spinner cost 12 paints a second instead of 62.
+            // A frame owed but held back sleeps until it may paint. Waking for
+            // the cadence first only spins: a stale clock asks for zero until
+            // a paint redraws it.
             let cadence = self.sessions[self.focused].app.cadence();
-            match self.next_wake(cadence.frame().unwrap_or(IDLE_POLL)).await {
+            let wait = if dirty == Dirty::NO {
+                cadence.frame().unwrap_or(IDLE_POLL)
+            } else {
+                paint_in
+            };
+            match self.next_wake(wait).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
                 Some(wake) => {
                     dirty = Dirty::YES;
+                    input_owed |= matches!(wake, Wake::Input(_));
                     if let Err(e) = self.handle_wake(wake) {
                         break Err(e);
                     }
@@ -1351,12 +1390,16 @@ impl<'t> EventLoop<'t> {
         self.sessions[idx].app.update(Msg::Agent(envelope));
     }
 
-    async fn drain_channels(&mut self) -> Result<Dirty> {
+    /// Also reports whether a keypress was handled, so its frame skips the
+    /// `FRAME_BUDGET` wait like one the loop woke for.
+    async fn drain_channels(&mut self) -> Result<(Dirty, bool)> {
         let mut dirty = Dirty::NO;
+        let mut input = false;
         // Leftovers beyond the budget are picked up right after the next draw.
         for _ in 0..DRAIN_BUDGET {
             match self.pending_wake().await {
                 Some(wake) => {
+                    input |= matches!(wake, Wake::Input(_));
                     self.handle_wake(wake)?;
                     dirty = Dirty::YES;
                 }
@@ -1398,7 +1441,7 @@ impl<'t> EventLoop<'t> {
                 runtime.id()
             ));
         }
-        Ok(dirty)
+        Ok((dirty, input))
     }
 
     fn handle_ui_action(&mut self, action: UiAction) {
@@ -2811,18 +2854,7 @@ impl<'t> EventLoop<'t> {
                 })
                 .collect::<Vec<_>>(),
         )));
-        let live: Vec<(Arc<str>, Arc<dyn Provider>)> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                let loaded = s.slot.load();
-                (
-                    Arc::clone(&loaded.model.provider),
-                    Arc::clone(&loaded.provider),
-                )
-            })
-            .collect();
-        let live = Arc::new(live);
+        let live = Arc::new(live_providers(self.sessions.iter().map(|s| &*s.slot)));
         tokio::spawn(async move {
             let mut pending = FuturesUnordered::new();
             for slug in slugs {

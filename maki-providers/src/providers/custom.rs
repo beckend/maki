@@ -91,7 +91,6 @@ fn create_from(
     timeouts: Timeouts,
 ) -> Result<Box<dyn Provider>, AgentError> {
     let protocol = def.protocol.ok_or_else(|| unknown_provider(slug))?;
-    let api_key_env = resolve_api_key_env(slug, Some(def));
     let resolved = ResolvedAuth::bearer(slug, pool.current())?
         .with_base_url(resolve_base_url(slug, Some(def)));
     let auth = Arc::new(Mutex::new(resolved));
@@ -100,10 +99,7 @@ fn create_from(
     // `auth.base_url`, which outranks anything the config could carry here, so
     // restating it would be the same string twice. The slug is what matters,
     // since that is how the compat layer finds `<SLUG>_BASE_URL` at all.
-    let options = CodecOptions {
-        api_key_env: api_key_env.into(),
-        ..CodecOptions::new(protocol, slug.to_owned())
-    };
+    let options = CodecOptions::new(protocol, slug.to_owned());
     Ok(super::codec::build(options, auth, timeouts))
 }
 
@@ -487,13 +483,34 @@ async fn probe(
     def: &ProviderDef,
     provider: Result<Box<dyn Provider>, AgentError>,
 ) -> Result<Vec<String>, AgentError> {
-    let mut models = provider?.list_models().await?;
-    overlay_declared_tiers(def, &mut models);
-    model_registry::set_known_models(slug, models.clone());
+    let models = remember_listing(slug, def, provider?.as_ref()).await?;
     Ok(models
         .into_iter()
         .map(|m| format!("{slug}/{}", m.id))
         .collect())
+}
+
+/// A headless session never runs [`discover_models`], so it asks here for the
+/// one entry it talks to. Only an entry with `discover_models` is listed, like
+/// at startup.
+pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Result<(), AgentError> {
+    let owned = slug.to_owned();
+    let def = blocking(move || ProvidersConfig::load_or_default().providers.remove(&owned)).await;
+    match def.filter(|def| def.discover_models && def.protocol.is_some()) {
+        Some(def) => remember_listing(slug, &def, provider).await.map(drop),
+        None => Ok(()),
+    }
+}
+
+async fn remember_listing(
+    slug: &str,
+    def: &ProviderDef,
+    provider: &dyn Provider,
+) -> Result<Vec<ModelInfo>, AgentError> {
+    let mut models = provider.list_models().await?;
+    overlay_declared_tiers(def, &mut models);
+    model_registry::set_known_models(slug, models.clone());
+    Ok(models)
 }
 
 /// Discovery via the openai compat layer never reports tiers, so stored models

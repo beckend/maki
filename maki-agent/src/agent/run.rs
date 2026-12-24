@@ -1259,6 +1259,9 @@ impl<'h> Agent<'h> {
 
     fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
+        let subsidised_list_cost = self
+            .model
+            .subsidised_list_cost(&response.usage, self.opts.fast);
         // The ledger banks the un-subsidised list price for every model, not
         // just subsidised ones, so `Done.list_cost` is a real total on a
         // metered run instead of the auto-compaction turns alone. The two
@@ -1269,6 +1272,12 @@ impl<'h> Agent<'h> {
             cost,
             self.model.list_cost(&response.usage, self.opts.fast),
         );
+        self.ledger.record(
+            &self.model.spec(),
+            response.usage,
+            cost,
+            subsidised_list_cost,
+        );
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
@@ -1276,9 +1285,7 @@ impl<'h> Agent<'h> {
                 model: self.model.id.clone(),
                 provider: Arc::clone(&self.model.provider),
                 cost,
-                subsidised_list_cost: self
-                    .model
-                    .subsidised_list_cost(&response.usage, self.opts.fast),
+                subsidised_list_cost,
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
             })))

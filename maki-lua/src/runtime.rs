@@ -70,7 +70,8 @@ use crate::api::slot::{
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
+    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
+    normalize_header, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
@@ -228,8 +229,9 @@ const CAP_REACHED_MSG: &str = "background tasks already running";
 const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
-const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
-     continue other work or end your turn. Stop it with task_stop if no longer needed.";
+const RECEIPT_TAIL: &str = "Its result arrives as a message in a later turn, so ending your \
+     turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. \
+     Stop it with task_stop if no longer needed.";
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
@@ -365,14 +367,8 @@ impl LoadContext {
     /// any slug maki does not ship without a separate grant.
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
-            plugin_dir,
-            permissions,
-            granted_providers: Arc::from(Vec::new()),
-            opts: PluginOpts::default(),
-            revision_guard: None,
-            package: false,
             authority: DeclAuthority::Config,
-            also_requires: Vec::new(),
+            ..Self::plain(plugin_dir, permissions)
         }
     }
 }
@@ -909,7 +905,7 @@ impl TaskCell {
             call: None,
             background_hook: None,
             deadline_changed: watch::Sender::new(()),
-            bufs: BufferStore::new(),
+            bufs: BufferStore::default(),
             live,
             root_buf: None,
             live_sink: None,
@@ -3940,7 +3936,7 @@ impl LuaRuntime {
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
@@ -4796,10 +4792,7 @@ impl LuaRuntime {
         };
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
-            let call = covered(
-                slot,
-                ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
-            );
+            let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
@@ -4862,15 +4855,9 @@ async fn compute_header(
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
     match result {
-        Ok(LuaValue::String(s)) => match s.to_str() {
-            Ok(s) => HeaderResult::plain(s.to_owned()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(_) => HeaderResult::plain(tool.to_string()),
+        Ok(value) => {
+            normalize_header(value).unwrap_or_else(|| HeaderResult::plain(tool.to_string()))
+        }
         Err(e) => {
             tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
@@ -4945,7 +4932,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                     break;
                 };
                 let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                if let Err(e) = scope.scope_future(func.call(LuaValue::Table(data))).await {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                     break;
                 }
@@ -5034,23 +5021,15 @@ fn spawn_restore(
 }
 
 fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let take_buf = |value: &LuaValue| {
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(handle.buf.take())
+    };
     let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
+        LuaValue::UserData(_) => (Some(take_buf(ret)?), None),
         LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
+            let field = |key: &str| take_buf(&t.get(key).ok()?);
+            (field("body"), field("header"))
         }
         // A nil restore leaves the output to the host, as a live call with no
         // body does. Returning None here would also lose the header that
@@ -6511,6 +6490,7 @@ mod tests {
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
+    use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
@@ -6536,7 +6516,7 @@ mod tests {
 
     fn test_lua() -> Lua {
         let lua = Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -6757,7 +6737,12 @@ mod tests {
                 });
                 let owed = OwedPaints::default();
 
-                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+                let observer = lua.create_function(|_, ()| Ok(())).unwrap();
+                let painter = busy_painter(Arc::clone(&buf), owed.clone(), observer);
+                let click = default_click(&buf, || lua.create_function(|_, ()| Ok(()))).unwrap();
+                assert!(click_fn(&buf).is_some());
+                drop_in_collector(&lua, (painter, click));
+                assert!(click_fn(&buf).is_none());
 
                 assert_eq!(
                     changes.load(Ordering::SeqCst),
@@ -6835,7 +6820,7 @@ mod tests {
         let scope = TaskScope::new(&lua, task_cell(None));
         let handle = {
             let _active = scope.enter();
-            let handle = with_task_bufs(&lua, |store| store.create()).unwrap();
+            let handle = BufHandle::scratch();
             lua.globals()
                 .set("buf", lua.create_userdata(handle.clone()).unwrap())
                 .unwrap();
@@ -6849,12 +6834,12 @@ mod tests {
         let shared = Arc::clone(&handle.buf);
         shared.append(SnapshotLine { spans: vec![] });
         assert!(lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&shared).is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
         shared.append(SnapshotLine { spans: vec![] });
         assert!(!lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&shared).is_none());
     }
 
     fn task_cell(live: Option<LiveCtx>) -> TaskCell {
