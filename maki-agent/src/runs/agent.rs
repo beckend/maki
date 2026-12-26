@@ -4,11 +4,12 @@
 //! anything the parent's turn cancels.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use maki_config::ModelPolicy;
 use maki_providers::model::ModelTier;
 use maki_providers::provider::{self, Provider};
@@ -18,6 +19,7 @@ use maki_providers::{
 };
 use maki_storage::sessions::StoredThinking;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::broker::{Begin, PermissionBroker};
@@ -26,7 +28,9 @@ use super::notice::BODY_FILE_SUFFIX;
 use super::{
     AgentSpec, BodyRef, Clock, DoneReason as UnitDone, Terminal, UnitHub, UnitId, UnitResult,
 };
-use crate::agent::{LoadedInstructions, ModelSlot, UNAVAILABLE_RESULT, load_instruction_text};
+use crate::agent::{
+    LoadedInstructions, ModelSlot, SharedMessages, UNAVAILABLE_RESULT, load_instruction_text,
+};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -515,7 +519,7 @@ pub(super) fn start(
         turns: AtomicU32::new(0),
         staged: Mutex::default(),
         transcript: path,
-        saved: AtomicUsize::new(saved),
+        persist: Arc::new(AsyncMutex::new(PersistState { saved })),
     };
     let task = tokio::spawn(driver.drive(spec, launch));
     *lock(&run.task) = Some(task);
@@ -532,10 +536,21 @@ struct Driver {
     /// Taken from the inbox to start or restart a turn, not yet in history.
     staged: Mutex<Vec<InboxItem>>,
     /// Where the history is saved turn by turn; `None` without a journal.
-    transcript: Option<std::path::PathBuf>,
-    /// How many history messages the transcript file already holds.
-    saved: AtomicUsize,
+    transcript: Option<PathBuf>,
+    /// How many history messages the transcript file already holds, and the
+    /// lock that serializes its two writers: the turn-end persist and the
+    /// progressive watcher, so the two cannot double-write a message.
+    persist: Arc<AsyncMutex<PersistState>>,
 }
+
+/// The transcript's write position.
+#[derive(Debug)]
+struct PersistState {
+    saved: usize,
+}
+
+/// How long between progressive transcript writes while a turn runs.
+const PERSIST_TICK: Duration = Duration::from_secs(1);
 
 /// How one `Agent::run` ended, with what the model said.
 struct TurnEnd {
@@ -659,13 +674,38 @@ impl Driver {
                 .as_ref()
                 .map_or_else(Vec::new, |snapshot| snapshot.as_ref().clone()),
         );
+        let persister = self.spawn_persister(&mut history);
         self.drive_loop(spec, launch, &mut history).await;
+        if let Some(persister) = persister {
+            persister.abort();
+        }
         // Taken into a transcript that no request will ever carry now.
         let mut left: Vec<InboxItem> = std::mem::take(&mut *lock(&self.staged));
         left.extend(history.take_landed().into_iter().map(|(item, _)| item));
         if let Some(hub) = self.hub() {
             hub.messages_dropped(&left, "recipient_stopped");
         }
+    }
+
+    /// Writes the transcript while a turn runs, not only at its end: the
+    /// mirror sees every message as it lands, so a crash mid-turn loses
+    /// seconds of conversation instead of the whole turn, and a revived run
+    /// comes back with the work it did.
+    fn spawn_persister(&self, history: &mut History) -> Option<tokio::task::JoinHandle<()>> {
+        let path = self.transcript.clone()?;
+        let state = Arc::clone(&self.persist);
+        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(history.snapshot().clone()));
+        let taken = std::mem::replace(history, History::new(Vec::new()));
+        *history = taken.with_mirror(mirror.clone());
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PERSIST_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let messages = Arc::clone(&mirror.load_full().messages);
+                Self::persist_messages(&messages, Some(&path), &state).await;
+            }
+        }))
     }
 
     async fn drive_loop(&self, spec: AgentSpec, launch: AgentLaunch, history: &mut History) {
@@ -1183,15 +1223,29 @@ impl Driver {
     /// Appends what the turn added to the transcript file. Off the executor:
     /// it is a file write, and the run is not waiting on anything else.
     async fn persist(&self, history: &History) {
-        let Some(path) = self.transcript.clone() else {
+        Self::persist_messages(history.as_slice(), self.transcript.as_ref(), &self.persist).await;
+    }
+
+    /// Writes the messages past what the file already holds. Shared by the
+    /// turn-end persist and the progressive watcher, under one lock, so the
+    /// two cannot double-write or skip a message.
+    async fn persist_messages(
+        messages: &[Message],
+        transcript: Option<&PathBuf>,
+        state: &AsyncMutex<PersistState>,
+    ) {
+        let Some(path) = transcript.cloned() else {
             return;
         };
-        let all = history.as_slice();
-        let saved = self.saved.load(Ordering::Relaxed);
-        let shrunk = all.len() < saved;
-        let slice = if shrunk { all } else { &all[saved..] };
+        let mut state = state.lock().await;
+        let shrunk = messages.len() < state.saved;
+        let slice = if shrunk {
+            messages
+        } else {
+            &messages[state.saved..]
+        };
         let batch = slice.to_vec();
-        let total = all.len();
+        let total = messages.len();
         let wrote = tokio::task::spawn_blocking(move || {
             if shrunk {
                 super::transcript::rewrite(&path, &batch)
@@ -1201,7 +1255,7 @@ impl Driver {
         })
         .await;
         match wrote {
-            Ok(Ok(())) => self.saved.store(total, Ordering::Relaxed),
+            Ok(Ok(())) => state.saved = total,
             Ok(Err(e)) => tracing::warn!(error = %e, "transcript write failed"),
             Err(e) => tracing::warn!(error = %e, "transcript write failed"),
         }

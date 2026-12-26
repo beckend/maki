@@ -1,7 +1,8 @@
 //! Per-turn transcripts of agent runs (design 7.4): one JSON message per line
-//! in `<journal dir>/transcripts/<handle>.ndjson`, appended at each turn end,
-//! so a crash loses at most the turn in flight and a cold revive can rebuild
-//! the history.
+//! in `<journal dir>/transcripts/<handle>.ndjson`, appended as the history
+//! grows (a watcher writes the mid-turn deltas, the driver writes at turn
+//! end), so a crash loses seconds of conversation and a cold revive can
+//! rebuild the history.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};

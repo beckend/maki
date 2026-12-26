@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
@@ -777,6 +777,45 @@ async fn a_bound_subagent_with_a_live_process_still_ends() {
         "the process is gone: {:?}",
         view.state
     );
+}
+
+/// Polls until `f` holds; the watcher under test is on its own schedule.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A crash mid-turn loses seconds, not the turn: the transcript already
+/// holds what the turn landed while the next request is still in flight, so
+/// a revived run comes back with the work it did.
+#[tokio::test]
+async fn the_transcript_is_persisted_while_a_turn_runs() {
+    let (release, gate) = flume::bounded::<()>(1);
+    // A call with no side effects: a spawned shell that settles mid-turn
+    // would wake the run out of the gate and restart it into an empty script.
+    let inspect = tool_use("t1", "runs", json!({}));
+    let script = Script::new(vec![(
+        CHILD,
+        vec![Step::Reply(inspect), Step::Gate(gate, reply("done"))],
+    )]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+    // The second request is gated; the tool call of the first has landed.
+    await_requests(&script, CHILD, 2).await;
+    let path = rig
+        .hub
+        .transcript_path(ack.handle.as_str())
+        .expect("the run has a transcript path");
+    until("the turn's messages on disk", || {
+        super::transcript::load(&path).is_some_and(|m| m.len() >= 3)
+    })
+    .await;
+    assert!(release.send(()).is_ok());
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(done_reason(&view), DoneReason::Completed);
 }
 
 /// A subagent with no process of its own still ends its turn and tells its
