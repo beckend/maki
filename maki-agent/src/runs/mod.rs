@@ -1419,7 +1419,16 @@ impl UnitHub {
 
     /// An agent finished a turn: `Running` becomes `Idle` and the result is
     /// kept in the record. False when the run is already on its way down.
-    pub(crate) fn settle_idle(&self, id: UnitId, result: UnitResult, notify: bool) -> bool {
+    /// `waiting` says the turn ended with work still running below the run,
+    /// so the event says `waiting` instead of `idle`: the run has not
+    /// finished, and the user's view should not read it as done.
+    pub(crate) fn settle_idle(
+        &self,
+        id: UnitId,
+        result: UnitResult,
+        notify: bool,
+        waiting: bool,
+    ) -> bool {
         let mut table = self.table();
         let Some(unit) = table.units.get_mut(&id) else {
             return false;
@@ -1457,7 +1466,11 @@ impl UnitHub {
             id,
             AgentEvent::NativeRunStateChanged {
                 handle,
-                state: "idle".to_owned(),
+                state: if waiting {
+                    "waiting".to_owned()
+                } else {
+                    "idle".to_owned()
+                },
             },
         );
         table.outbox.push(event);

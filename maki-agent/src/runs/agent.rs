@@ -824,12 +824,12 @@ impl Driver {
                     // make the call come back early with a partial answer.
                     let live = self.has_live_children();
                     if live && spec.one_shot && !self.run.bound_to_caller {
-                        match self.park(result, false).await {
+                        match self.park(result, false, true).await {
                             Parked::Again(text) => message = text,
                             Parked::Stopped => return,
                         }
                     } else if !spec.one_shot {
-                        match self.park(result, !interrupted).await {
+                        match self.park(result, !interrupted, false).await {
                             Parked::Again(text) => message = text,
                             Parked::Stopped => return,
                         }
@@ -850,7 +850,7 @@ impl Driver {
     /// the run was returning starts the next turn, otherwise the run goes
     /// `Idle`, so a send either lands before this check or sees `Idle` and
     /// wakes the run. Nothing is lost between the two.
-    fn settle(&self, result: UnitResult, notify: bool) -> Settled {
+    fn settle(&self, result: UnitResult, notify: bool, waiting: bool) -> Settled {
         let mut guard = self.run.inbox.lock();
         if self.run.token.is_cancelled() {
             return Settled::Stopped;
@@ -864,7 +864,7 @@ impl Driver {
         guard.set_phase(Phase::Idle);
         let idle = self
             .hub()
-            .is_some_and(|hub| hub.settle_idle(self.id, result, notify));
+            .is_some_and(|hub| hub.settle_idle(self.id, result, notify, waiting));
         if idle {
             Settled::Idle
         } else {
@@ -891,9 +891,11 @@ impl Driver {
 
     /// Goes `Idle` and waits for something to wake the run. `notify` tells
     /// the owner the run finished its turn; a run that still has work below
-    /// it passes `false`, because it has not finished.
-    async fn park(&self, result: UnitResult, notify: bool) -> Parked {
-        match self.settle(result, notify) {
+    /// it passes `false`, because it has not finished. `waiting` makes the
+    /// state event say `waiting` instead of `idle`, so the user view does
+    /// not read a parked run as done.
+    async fn park(&self, result: UnitResult, notify: bool, waiting: bool) -> Parked {
+        match self.settle(result, notify, waiting) {
             Settled::Restart(text) => Parked::Again(text),
             Settled::Idle => {
                 // Not under the inbox lock `settle` held: a sweep may stop

@@ -9,7 +9,7 @@ use maki_storage::sessions::StoredRun;
 use crate::components::runs_picker::RunRow;
 
 /// States a run can still leave. Everything else is a `DoneReason` spelling.
-const LIVE_STATES: [&str; 4] = ["queued", "running", "idle", "stopping"];
+const LIVE_STATES: [&str; 5] = ["queued", "running", "idle", "waiting", "stopping"];
 pub(crate) const LOST: &str = "lost";
 
 pub(crate) fn is_live(state: &str) -> bool {

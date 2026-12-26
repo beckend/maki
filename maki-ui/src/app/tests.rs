@@ -14648,6 +14648,52 @@ fn a_working_native_run_counts_as_a_background_task() {
     assert_eq!(app.running_background_tasks().count(), 0);
 }
 
+/// A run that parks on the processes it spawned (`waiting`) has not ended:
+/// the task list keeps its spinner, and the status bar keeps counting it,
+/// until the run truly finishes.
+#[test]
+fn a_waiting_run_keeps_its_spinner() {
+    let mut app = streaming_app();
+    start_run(&mut app, RUN_A, "reader", None, true);
+    let idx = app.chat_index[RUN_A];
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::NativeRunStateChanged {
+            handle: RUN_A.into(),
+            state: "waiting".into(),
+        },
+        subagent: Some(subagent_info_with_tx(RUN_A, "reader", None)),
+        run_id: maki_agent::BACKGROUND_RUN_ID,
+    })));
+    assert_eq!(app.chats[idx].run.as_ref().unwrap().state, "waiting");
+    assert!(
+        !app.chats[idx].is_finished(),
+        "waiting is not an end: the tab stays open"
+    );
+    assert_eq!(
+        app.chats[idx].task_status(),
+        TaskStatus::Working,
+        "the spinner keeps going while the run's processes report back"
+    );
+    assert_eq!(app.running_background_tasks().count(), 1);
+    assert!(app.is_working());
+    // And a live view counts it, so /stop can reach it.
+    assert!(
+        app.native_runs
+            .live_handles()
+            .contains(&RUN_A.to_string().as_str())
+    );
+    // The wake flips it back to running as before.
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::NativeRunStateChanged {
+            handle: RUN_A.into(),
+            state: "running".into(),
+        },
+        subagent: Some(subagent_info_with_tx(RUN_A, "reader", None)),
+        run_id: maki_agent::BACKGROUND_RUN_ID,
+    })));
+    assert_eq!(app.chats[idx].run.as_ref().unwrap().state, "running");
+}
+
 #[test]
 fn a_completed_one_shot_run_tab_takes_input() {
     let mut app = streaming_app();

@@ -700,6 +700,20 @@ async fn a_subagent_with_a_live_process_does_not_end() {
     // instead of ending.
     let view = settle(&rig, ack.id).await;
     assert_eq!(view.state.label(), "idle", "the subagent did not end");
+    // The state event says `waiting`, not `idle`: the user's view must not
+    // read a parked run as done.
+    let waiting = drain_events(&mut *rig.events.lock().await)
+        .into_iter()
+        .any(|e| {
+            matches!(
+                e.event,
+                AgentEvent::NativeRunStateChanged { ref state, .. } if state == "waiting"
+            ) && e
+                .subagent
+                .as_ref()
+                .is_some_and(|s| s.parent_tool_use_id.as_str() == ack.handle.as_str())
+        });
+    assert!(waiting, "the park announces itself as waiting");
     assert!(
         !rig.hub.get(proc).unwrap().state.is_done(),
         "the process keeps running: {:?}",

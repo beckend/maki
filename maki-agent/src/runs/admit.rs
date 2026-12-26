@@ -706,7 +706,12 @@ mod tests {
                         }
                         6 if !ids.is_empty() => {
                             // A running agent goes idle...
-                            hub.settle_idle(ids[next(ids.len())], UnitResult::default(), false);
+                            hub.settle_idle(
+                                ids[next(ids.len())],
+                                UnitResult::default(),
+                                false,
+                                false,
+                            );
                         }
                         7 if !ids.is_empty() => {
                             // ...and an idle one is woken: it asks for a slot again.
@@ -776,7 +781,7 @@ mod tests {
         let main = hub.main();
         let token = CancelToken::none();
         let idle = agent(&hub, main, "idle");
-        assert!(hub.settle_idle(idle, UnitResult::default(), false));
+        assert!(hub.settle_idle(idle, UnitResult::default(), false, false));
         let holder = agent(&hub, main, "holder");
         let queued = agent(&hub, main, "queued");
         assert_eq!(state(&hub, queued), "queued (position 1 of 1)");

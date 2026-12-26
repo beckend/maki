@@ -269,10 +269,10 @@ async fn an_older_read_cannot_consume_a_later_idle_notice() {
     let main = rig.hub.main();
     let id = run(&rig, NoticePolicy::Wake);
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     let seen = claim_of(&rig, id);
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     rig.hub.claim(main, None, seen);
     let left = rig.hub.pending_notices(main);
     assert_eq!(left.len(), 1, "the second idle is news: {left:?}");
@@ -293,7 +293,7 @@ async fn idle_expiry_is_silent() {
     let main = rig.hub.main();
     let id = run(&rig, NoticePolicy::Wake);
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     main_inbox(&rig).drain_step();
     rig.clock.advance(Duration::from_secs(24 * 3600));
     rig.hub.stop(main, &[id], StopOpts::default());
@@ -393,7 +393,7 @@ async fn abandoned_claim_still_delivers_once_and_later_settles_are_news() {
     let main = rig.hub.main();
     let id = run(&rig, NoticePolicy::Wake);
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     rig.hub.claim(main, Some("t1"), claim_of(&rig, id));
     // The call was cancelled: nothing commits, the claim is released.
     rig.hub.release_claims(&["t1".to_owned()]);
@@ -401,10 +401,10 @@ async fn abandoned_claim_still_delivers_once_and_later_settles_are_news() {
     assert!(main_inbox(&rig).drain_step().is_empty());
     // Woken and idle again: a new generation, not suppressed by the old read.
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     rig.hub.claim(main, None, claim_of(&rig, id));
     set_state(&rig, id, UnitState::Running);
-    assert!(rig.hub.settle_idle(id, UnitResult::default(), true));
+    assert!(rig.hub.settle_idle(id, UnitResult::default(), true, false));
     assert_eq!(
         main_inbox(&rig).drain_step().len(),
         1,

@@ -27,6 +27,8 @@ A run that finishes leaves a notice for `main`. A notice can wake `main` (when t
 
 Every run is journaled the moment it is spawned, and an agent's conversation is written to its transcript as it grows — while a turn runs, not only at its end. So a crash or a `kill -9` loses seconds of a subagent's work, not the whole turn, and a run brought back that way (`send` it a message, or type in its tab) resumes from what it had done.
 
+A subagent that ends its turn with processes of its own still running parks instead of ending, and its state reads `waiting` — in `/runs` and in the task list, whose spinner keeps going until the run really ends.
+
 A subagent that ends its turn while a process it spawned is still running has not ended: the process keeps running, its report comes back to the subagent, and that report starts another turn of the subagent. The parent hears nothing until the subagent really ends, which is when it has no process of its own running. The main session works the same way: a process it started outlives its turn and reports back to it.
 
 ## In the terminal
