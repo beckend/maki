@@ -3816,7 +3816,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maki"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "clap",
  "color-eyre",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "maki-acp"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "agent-client-protocol-schema",
  "color-eyre",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "maki-agent"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "dotenvy",
@@ -3940,7 +3940,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config-macro"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "maki-docgen"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "maki-agent",
  "maki-config",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "maki-highlight"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "serde_json",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "maki-interpreter"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "getrandom 0.4.3",
  "monty",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua-macro"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4075,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "maki-markdown"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "fastrand",
  "maki-highlight",
@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "maki-otel"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "http",
  "maki-config",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "maki-pack"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "maki-storage",
  "serde",
@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "maki-providers"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "aws-config",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "maki-storage"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arc-swap",
  "bs58",
@@ -4187,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "maki-ui"
-version = "1.0.28-fork"
+version = "1.0.29-fork"
 dependencies = [
  "arboard",
  "arc-swap",
