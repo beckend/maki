@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, FactSource, IMAGE_PLACEHOLDER, ImageSource, InputTransformation,
-    Message, Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse,
+    Message, Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     accept_sent_images, forgive_refused_images, model_registry, refuse_sent_images,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
@@ -135,6 +135,10 @@ pub struct ModelSlot {
 /// was waiting on the old model goes out on the new one.
 pub type LiveModelSource = dyn Fn() -> Option<Arc<ModelSlot>> + Send + Sync;
 
+/// A host's live thinking pick, read at every request boundary the way
+/// [`LiveModelSource`] is.
+pub type LiveThinkingSource = dyn Fn() -> Option<ThinkingConfig> + Send + Sync;
+
 enum TurnOutcome {
     Continue,
     Done(DoneReason),
@@ -239,6 +243,8 @@ pub struct Agent<'h> {
     model_sync: Option<Arc<ArcSwap<ModelSlot>>>,
     /// A host's live pick for this run, read at every request boundary.
     live_model: Option<Arc<LiveModelSource>>,
+    /// The host's live thinking pick, read at every request boundary.
+    live_thinking: Option<Arc<LiveThinkingSource>>,
     stop_continuations: u32,
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
@@ -297,6 +303,7 @@ impl<'h> Agent<'h> {
             runs: params.runs,
             model_sync: None,
             live_model: None,
+            live_thinking: None,
             stop_continuations: 0,
             moved_last_round: false,
         }
@@ -313,6 +320,13 @@ impl<'h> Agent<'h> {
     /// retry that was waiting on the old model goes out on the new one.
     pub fn with_live_model(mut self, live: Arc<LiveModelSource>) -> Self {
         self.live_model = Some(live);
+        self
+    }
+
+    /// Reads the host's live thinking pick at every request boundary, so a
+    /// pick made after the turn started reaches the next attempt.
+    pub fn with_live_thinking(mut self, live: Arc<LiveThinkingSource>) -> Self {
+        self.live_thinking = Some(live);
         self
     }
 
@@ -874,6 +888,7 @@ impl<'h> Agent<'h> {
                 session_id: self.session_id.as_ref(),
                 retry: self.retry_policy(),
                 live_model: self.live_model.as_deref(),
+                live_thinking: self.live_thinking.as_deref(),
             },
             Some(self.gauge),
             &self.event_tx,

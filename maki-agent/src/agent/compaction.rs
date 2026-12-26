@@ -1096,6 +1096,7 @@ impl Summarizer<'_> {
                 session_id,
                 retry: self.retry,
                 live_model: None,
+                live_thinking: None,
             },
             Route::Fork(live) => StreamRequest {
                 provider: self.session_provider,
@@ -1108,6 +1109,7 @@ impl Summarizer<'_> {
                 session_id,
                 retry: self.retry.without_waits(),
                 live_model: None,
+                live_thinking: None,
             },
         }
     }

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::agent::run::{LiveModelSource, LiveThinkingSource};
 use maki_providers::provider::Provider;
 use maki_providers::retry::{RetryKind, RetryPolicy, RetryState};
 use maki_providers::{
@@ -14,7 +15,6 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use super::LiveModelSource;
 use crate::cancel::CancelToken;
 use crate::{AgentError, AgentEvent, EventSender};
 
@@ -244,6 +244,10 @@ pub(crate) struct StreamRequest<'a> {
     /// The host's live model pick, read at every request boundary so a retry
     /// that was waiting on the old model goes out on the new one.
     pub live_model: Option<&'a LiveModelSource>,
+    /// The host's live thinking pick, read at every request boundary the way
+    /// `live_model` is: a pick made while the request retries goes out on the
+    /// next attempt.
+    pub live_thinking: Option<&'a LiveThinkingSource>,
 }
 
 /// `gauge` is `None` for a request whose messages are not the session's, as
@@ -267,6 +271,7 @@ pub(crate) async fn stream_with_retry(
         session_id,
         retry: retry_policy,
         live_model,
+        live_thinking,
     } = req;
     let runs_tools = gauge.is_some();
     let mut model_cur = model.clone();
@@ -328,6 +333,22 @@ pub(crate) async fn stream_with_retry(
                 .map_err(|_| StreamError::Cancelled {
                     streamed: String::new(),
                 })?;
+        }
+        // A live thinking pick rides the same boundary: the level is
+        // clamped to the model that is about to see it, and the budgets
+        // start over, for the thinking room moves with the level.
+        if let Some(pick) = live_thinking.and_then(|source| source()) {
+            let next = pick.clamped(&model_cur);
+            if next != opts.thinking {
+                info!(
+                    from = %opts.thinking.to_string(),
+                    to = %next.to_string(),
+                    "adopting the live thinking pick during a request"
+                );
+                opts.thinking = next;
+                roomy = output_budget.for_prompt(&model_cur, opts, 0);
+                budget = output_budget.for_prompt(&model_cur, opts, prompt);
+            }
         }
         let current_provider: &dyn Provider = live_provider.as_deref().unwrap_or(provider);
         let messages: &[Message] = &adapted;
@@ -464,6 +485,9 @@ pub(crate) async fn stream_with_retry(
                         live_model
                             .and_then(|source| source())
                             .is_some_and(|slot| slot.model.spec() != model_cur.spec())
+                            || live_thinking
+                                .and_then(|source| source())
+                                .is_some_and(|pick| pick.clamped(&model_cur) != opts.thinking)
                     };
                     wait_retry(delay, cancel, model_changed).await;
                 }
@@ -842,6 +866,7 @@ mod tests {
                 opts: RequestOptions::default(),
                 output_budget,
                 session_id: None,
+                live_thinking: None,
                 retry,
                 live_model: None,
             },
@@ -1003,6 +1028,7 @@ mod tests {
                 opts: RequestOptions::default(),
                 output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
+                live_thinking: None,
                 retry: RetryPolicy {
                     base_delay: Duration::from_secs(60),
                     max_delay: Duration::from_secs(120),
@@ -1032,8 +1058,121 @@ mod tests {
         assert_eq!(requests[0].model, picked_model.id);
     }
 
+    /// A thinking pick made while the request retries goes out on the next
+    /// attempt: the level rides the same request boundary the model pick
+    /// does, wakes the retry wait, and the budgets start over, for the
+    /// thinking room moves with the level.
+    #[tokio::test]
+    async fn a_live_thinking_pick_moves_a_retrying_request_to_it() {
+        // The first attempt is refused; the second sees the pick and answers.
+        struct FailOnce {
+            failed: Mutex<bool>,
+            thinking_seen: Mutex<Vec<ThinkingConfig>>,
+        }
+        impl Provider for FailOnce {
+            fn stream_message<'a>(
+                &'a self,
+                _: &'a Model,
+                _: &'a [Message],
+                _: &'a str,
+                _: &'a Value,
+                _: &'a UnboundedSender<ProviderEvent>,
+                opts: RequestOptions,
+                _: Option<&'a SessionRef>,
+            ) -> maki_providers::provider::BoxFuture<'a, Result<StreamResponse, AgentError>>
+            {
+                Box::pin(async move {
+                    self.thinking_seen.lock().unwrap().push(opts.thinking);
+                    let already_failed = {
+                        let mut failed = self.failed.lock().unwrap();
+                        let was = *failed;
+                        *failed = true;
+                        was
+                    };
+                    if already_failed {
+                        Ok(StreamResponse {
+                            message: Message::user("ok".into()),
+                            stop_reason: Some(maki_providers::StopReason::EndTurn),
+                            ..Default::default()
+                        })
+                    } else {
+                        Err(AgentError::api(429, "the request was refused"))
+                    }
+                })
+            }
+            fn list_models(
+                &self,
+            ) -> maki_providers::provider::BoxFuture<
+                '_,
+                Result<Vec<maki_providers::ModelInfo>, AgentError>,
+            > {
+                Box::pin(async { unimplemented!() })
+            }
+        }
+        let server = FailOnce {
+            failed: Mutex::new(false),
+            thinking_seen: Mutex::default(),
+        };
+        let live_pick = Arc::new(Mutex::new(None::<ThinkingConfig>));
+        let live: Arc<LiveThinkingSource> = {
+            let pick = Arc::clone(&live_pick);
+            Arc::new(move || *pick.lock().unwrap())
+        };
+        // The pick lands while the first attempt's retry waits out its delay.
+        tokio::spawn({
+            let pick = Arc::clone(&live_pick);
+            async move {
+                sleep(Duration::from_secs(1)).await;
+                *pick.lock().unwrap() = Some(ThinkingConfig::Budget(EXPLICIT_THINKING));
+            }
+        });
+        let (tx, _rx) = unbounded_channel();
+        let answered = stream_with_retry(
+            StreamRequest {
+                provider: &server,
+                model: &model_with(None),
+                messages: &transcript(),
+                system: "",
+                tools: &json!([]),
+                opts: opts_with(ThinkingConfig::Off),
+                output_budget: OutputBudget::Planned(TURN_BUDGET),
+                session_id: None,
+                live_thinking: Some(&*live),
+                retry: RetryPolicy {
+                    base_delay: Duration::from_secs(60),
+                    max_delay: Duration::from_secs(120),
+                    ..RetryPolicy::default()
+                },
+                live_model: None,
+            },
+            None,
+            &EventSender::new(tx, 0),
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        let seen = server.thinking_seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ThinkingConfig::Off,
+                ThinkingConfig::Budget(EXPLICIT_THINKING)
+            ],
+            "the first attempt went out before the pick, the second on it"
+        );
+        // The thinking room the picked level asks for is on the answered cap:
+        // the budget restarted when the pick was adopted.
+        assert_eq!(
+            answered.output_budget,
+            (EXPLICIT_THINKING * 2).max(TURN_BUDGET),
+            "the budget restarted with the thinking room the pick asks for"
+        );
+    }
+
     /// A race wakes from whichever side gets there first, so racing the token
     /// against the request still sent it about half the time. `race` checks the
+    /// token before it polls at all.
     /// token before it polls at all.
     #[tokio::test]
     async fn a_cancelled_run_is_never_billed_for_a_request() {
@@ -1052,6 +1191,7 @@ mod tests {
                 opts: RequestOptions::default(),
                 output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
+                live_thinking: None,
                 retry: RetryPolicy::default(),
                 live_model: None,
             },

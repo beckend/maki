@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
-    AgentError, ContentBlock, Message, Model, ProviderEvent, RequestOptions, Role, StopReason,
-    StreamResponse, TokenUsage,
+    AgentError, ContentBlock, Effort, Message, Model, ProviderEvent, RequestOptions, Role,
+    StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
@@ -3192,6 +3192,71 @@ mod revive {
         );
     }
 
+    /// A thinking level picked for a run is the run's for good: the journal
+    /// carries it, and the revive comes back on it.
+    #[tokio::test]
+    async fn a_picked_thinking_survives_a_restart_and_revive() {
+        let script = Script::new(vec![(CHILD, vec![Step::Reply(reply("first"))])]);
+        let (mut rig, dir) = journaled(&script, UnitLimits::default());
+        // The launch clamps the picked level to the model's support, and the
+        // catalog is cold here, so the run's model has to say it can think.
+        let mut thinking_model = (*rig.ctx.model).clone();
+        thinking_model.thinking_override = Some(ThinkingSupport::Yes);
+        rig.ctx.model = Arc::new(thinking_model);
+        let ack = spawn(&rig, CHILD, json!({})).await;
+        assert_eq!(settle(&rig, ack.id).await.state.label(), "idle");
+        stop(&rig, ack.id).await;
+        rig.hub
+            .set_thinking(
+                rig.hub.main(),
+                ack.id,
+                ThinkingConfig::Effort(Effort::XHigh),
+            )
+            .unwrap();
+        let spec = match &rig.hub.table().units.get(&ack.id).unwrap().kind {
+            UnitKind::Agent(spec) => spec.clone(),
+            UnitKind::Shell(_) => panic!("an agent run"),
+        };
+        assert_eq!(spec.thinking.as_deref(), Some("xhigh"));
+        rig.hub.journal.get().unwrap().flush();
+        let Rig {
+            hub,
+            ctx,
+            dir: _keep,
+            ..
+        } = rig;
+        drop(ctx);
+        drop(hub);
+
+        // The next process opens the same journal: the revive plans with the
+        // picked level, as the launch will clamp it to the model it resolves.
+        let script2 = Script::new(vec![]);
+        let mut rig2 = self::rig(&script2);
+        // The revived launch clamps to the model it resolves, and the catalog
+        // is cold here, so that model has to say it can think as well.
+        let mut thinking_model = (*rig2.ctx.model).clone();
+        thinking_model.thinking_override = Some(ThinkingSupport::Yes);
+        rig2.ctx.model = Arc::new(thinking_model);
+        rig2.hub
+            .attach_journal(Arc::new(reopen_journal(dir.clone())));
+        assert!(rig2.hub.reconcile().lost.is_empty());
+        let id = rig2
+            .hub
+            .resolve(rig2.hub.main(), ack.handle.as_str())
+            .unwrap();
+        let plan = rig2
+            .hub
+            .revive_plan(rig2.hub.main(), id)
+            .unwrap()
+            .expect("the finished run is revivable");
+        assert_eq!(plan.spec.thinking.as_deref(), Some("xhigh"));
+        let launch = AgentLaunch::prepare(&rig2.ctx, &plan.spec).await.unwrap();
+        assert_eq!(
+            launch.request_options().thinking,
+            ThinkingConfig::Effort(Effort::XHigh),
+            "the revived run starts on the level picked before the restart"
+        );
+    }
     /// A run the journal already knows takes the model the session kept: a
     /// journal that predates the pick still revives the run on it.
     #[test]

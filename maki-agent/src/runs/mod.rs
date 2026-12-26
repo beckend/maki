@@ -37,10 +37,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use event_listener::Event;
 
-use maki_providers::{Message, TokenUsage};
+use maki_providers::{Message, ThinkingConfig, TokenUsage};
 use maki_storage::frame::TopologyFacts;
 use maki_storage::id::MakiId;
 use maki_storage::runs::ModelRec;
+use maki_storage::sessions::StoredThinking;
 use serde::Deserialize;
 use serde_json::Value;
 #[cfg(test)]
@@ -2303,6 +2304,52 @@ impl UnitHub {
             handle,
             model,
         }));
+        self.release(table);
+        Ok(())
+    }
+
+    /// Sets the thinking level run `id`'s next turns run on. The same shape
+    /// as [`Self::set_model`]: a tombstone takes the pick for its revive, a
+    /// live run reads it at its next request boundary, and the choice is
+    /// journaled so a restart revives on it. The level is stored as typed;
+    /// each turn clamps it to the model that is about to see it.
+    pub fn set_thinking(
+        self: &Arc<Self>,
+        caller: UnitId,
+        id: UnitId,
+        thinking: ThinkingConfig,
+    ) -> Result<(), UnitError> {
+        let mut table = self.table();
+        if !self.is_below(&table, caller, id)
+            && !(caller == self.main && table.tombstones.contains_key(&id))
+        {
+            return Err(UnitError::NotReachable);
+        }
+        let unit = if table.units.contains_key(&id) {
+            table.units.get_mut(&id)
+        } else {
+            table.tombstones.get_mut(&id)
+        };
+        let unit = unit.ok_or(UnitError::UnknownRun)?;
+        let handle = unit.handle.to_string();
+        match &mut unit.kind {
+            UnitKind::Agent(spec) => {
+                spec.thinking = Some(StoredThinking::from(thinking).to_string())
+            }
+            UnitKind::Shell(_) => return Err(UnitError::NotAgent),
+        }
+        // A finished run has no driver to tell; its revive builds the launch
+        // from the spec above. A live one reads the override at its next
+        // request boundary.
+        if let Some(run) = table.agents.get(&id) {
+            run.set_thinking(thinking);
+        }
+        self.jot(maki_storage::runs::JournalRecord::Thinking(
+            maki_storage::runs::ThinkingRec {
+                handle,
+                thinking: StoredThinking::from(thinking),
+            },
+        ));
         self.release(table);
         Ok(())
     }

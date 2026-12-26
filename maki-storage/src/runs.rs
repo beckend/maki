@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::sessions::StoredThinking;
+
 use crate::StorageError;
 use crate::id::SessionRef;
 use crate::lock::{Lock, LockError};
@@ -77,6 +79,8 @@ pub enum JournalRecord {
     State(StateRec),
     /// The model the run's next turns use, picked after the spawn.
     Model(ModelRec),
+    /// The thinking level the run's next turns use, picked after the spawn.
+    Thinking(ThinkingRec),
     Msg(MsgRec),
     Ack(AckRec),
     Notice(NoticeRec),
@@ -95,6 +99,7 @@ impl JournalRecord {
                 Self::Hdr(_)
                     | Self::Spawn(_)
                     | Self::Model(_)
+                    | Self::Thinking(_)
                     | Self::Term(_)
                     | Self::Proc(_)
                     | Self::Mark(_)
@@ -108,6 +113,25 @@ pub struct ModelRec {
     pub handle: String,
     /// The spec the picker picked, e.g. `anthropic/claude-haiku-4-5`.
     pub model: String,
+}
+
+/// The thinking level a run's tab picked, after the spawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThinkingRec {
+    pub handle: String,
+    /// The stored spelling, as `maki.model.set` took it: `off`, `adaptive`,
+    /// an effort level, or a token count.
+    pub thinking: StoredThinking,
+}
+
+impl Default for ThinkingRec {
+    fn default() -> Self {
+        Self {
+            handle: String::new(),
+            thinking: StoredThinking::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -369,6 +393,15 @@ impl Replay {
                     && let Some(spec) = run.spawn.spec.as_object_mut()
                 {
                     spec.insert("model".to_owned(), Value::String(m.model));
+                }
+            }
+            JournalRecord::Thinking(t) => {
+                if let Some(run) = self.run_mut(&t.handle)
+                    && let Some(spec) = run.spawn.spec.as_object_mut()
+                {
+                    // The setting string `parse_setting` reads back, not the
+                    // struct: the spawn spec carries `thinking` as a string.
+                    spec.insert("thinking".to_owned(), Value::String(t.thinking.to_string()));
                 }
             }
             JournalRecord::Proc(p) => {

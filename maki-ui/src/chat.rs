@@ -89,6 +89,10 @@ pub struct Chat {
     pub list_cost: Option<f64>,
     pub context_size: u32,
     pub model_id: Option<String>,
+    /// The thinking level this run's tab picked, as `/thinking <level>` set
+    /// it. `None` keeps the run on the level its spawn carried. Display
+    /// only: the hub holds the effective value.
+    pub thinking_id: Option<String>,
     /// `research` or `general`: what kind of subagent this chat is. The
     /// session keeps it, so a child the journal lost comes back with the
     /// tools it had.
@@ -142,6 +146,7 @@ impl Chat {
             list_cost: None,
             context_size: 0,
             model_id: None,
+            thinking_id: None,
             subagent_type: None,
             opts: None,
             control: None,

@@ -226,14 +226,21 @@ impl AgentLaunch {
                 Err(e) => return Err(format!("invalid thinking: {e}")),
             },
         };
+        let thinking = match requested_thinking {
+            None => ctx.opts.thinking,
+            // An explicit pick for this run is the run's own: it is not a
+            // delegation under the spawner's ceiling, so an `off` or a
+            // smaller level on the spawner does not silence it. The model
+            // support is the only clamp left, below.
+            Some(pick) if pick.is_enabled() => pick,
+            Some(pick) => pick.clamp_to(ctx.opts.thinking),
+        };
         let opts = RequestOptions {
-            thinking: requested_thinking
-                .map_or(ctx.opts.thinking, |t| t.clamp_to(ctx.opts.thinking)),
+            thinking,
             fast: ctx.opts.fast,
             display: ctx.opts.display,
         }
         .clamped(&model);
-
         let vars = template::env_vars();
         let cwd = vars.apply("{cwd}").into_owned();
         let instructions_config = ctx.config.instructions.clone();
@@ -396,6 +403,9 @@ pub(super) struct AgentRun {
     /// The model the host picked for this run's next turns. `None` until one
     /// is picked; the launch's model holds until it is.
     model_override: ArcSwapOption<ModelSlot>,
+    /// The thinking level the host picked for this run's next turns. `None`
+    /// until one is picked; the launch's opts hold until they are.
+    thinking_override: ArcSwapOption<ThinkingConfig>,
     /// Test hooks: a named point of the driver parks until released.
     #[cfg(test)]
     pub(super) pauses: Mutex<std::collections::HashMap<&'static str, PauseHook>>,
@@ -430,6 +440,7 @@ impl AgentRun {
             inbox: Arc::new(Inbox::new(Phase::Running, max_message_bytes)),
             broker,
             model_override: ArcSwapOption::const_empty(),
+            thinking_override: ArcSwapOption::const_empty(),
             #[cfg(test)]
             pauses: Mutex::default(),
             task: Mutex::new(None),
@@ -440,6 +451,19 @@ impl AgentRun {
     /// The model this run's next turns run on, when the host picked one.
     pub(super) fn model_override(&self) -> Option<Arc<ModelSlot>> {
         self.model_override.load_full()
+    }
+
+    /// The thinking level this run's next turns run on, when the host picked
+    /// one. Read at every request boundary, so a pick made while the turn
+    /// retries goes out on the next attempt.
+    pub(super) fn thinking_override(&self) -> Option<ThinkingConfig> {
+        self.thinking_override.load_full().map(|t| *t)
+    }
+
+    /// The host's pick for this run's next turns. The turn in flight keeps
+    /// its level until the next request boundary.
+    pub(super) fn set_thinking(&self, thinking: ThinkingConfig) {
+        self.thinking_override.store(Some(Arc::new(thinking)));
     }
 
     /// A host's pick for this run's next turns. The turn in flight keeps the
@@ -1017,6 +1041,7 @@ impl Driver {
                 None => launch.params.clone(),
             };
             let live = Arc::clone(&self.run);
+            let live_thinking = Arc::clone(&self.run);
             let mut agent = Agent::new(
                 params,
                 AgentRunParams {
@@ -1032,7 +1057,8 @@ impl Driver {
             .with_user_response_rx(self.run.broker.receiver())
             .with_mcp(launch.mcp.clone())
             .with_local_tools(Arc::clone(&launch.local_tools))
-            .with_live_model(Arc::new(move || live.model_override()));
+            .with_live_model(Arc::new(move || live.model_override()))
+            .with_live_thinking(Arc::new(move || live_thinking.thinking_override()));
             let run = agent.run(input);
             let forward = async {
                 loop {

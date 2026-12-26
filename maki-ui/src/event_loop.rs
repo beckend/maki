@@ -48,12 +48,12 @@ use maki_providers::Timeouts;
 use maki_providers::model_registry;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, from_model};
-use maki_providers::{Message, Model, ModelTier};
+use maki_providers::{Message, Model, ModelTier, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::{SESSIONS_DIR, normalize_title};
+use maki_storage::sessions::{SESSIONS_DIR, StoredThinking, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -75,7 +75,7 @@ use crate::app::shell::{ShellEvent, spawn_shell};
 use crate::app::tasks::TaskWatch;
 use crate::app::{
     App, Attention, Msg, Notification, QueuedMessage, RUN_MODEL_NO_SESSION, RUN_NOT_LIVE,
-    SubmitOutcome, session_has_content, turn_response,
+    SubmitOutcome, THINKING_UNSUPPORTED_MSG, session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -2524,6 +2524,12 @@ impl<'t> EventLoop<'t> {
     ) -> UiReply {
         let app = &mut self.sessions[idx].app;
         if let Some(thinking) = thinking {
+            // A native run's tab in front: the pick belongs to that run, the
+            // way its model pick does, and reaches it at its next request
+            // boundary — mid-turn included.
+            if let Some(handle) = app.active_run_handle() {
+                return self.apply_run_thinking(idx, &handle, &thinking);
+            }
             app.set_thinking(&thinking)?;
         }
         if let Some(fast) = fast {
@@ -2536,6 +2542,58 @@ impl<'t> EventLoop<'t> {
         Ok(self.sessions[idx].app.model_state())
     }
 
+    /// A run's thinking pick landed: its next requests run on it, its tab
+    /// remembers the level, and the session's own thinking stays where it
+    /// was.
+    fn apply_run_thinking(&mut self, idx: usize, handle: &str, thinking: &str) -> UiReply {
+        let rt = &mut self.sessions[idx];
+        let parsed = StoredThinking::parse_setting(thinking)
+            .map_err(|e| e.to_string())
+            .and_then(|stored| {
+                rt.app
+                    .state
+                    .model
+                    .supports_thinking()
+                    .then_some(stored)
+                    .ok_or(THINKING_UNSUPPORTED_MSG.to_owned())
+            })
+            .map(ThinkingConfig::from);
+        let thinking = match parsed {
+            Ok(thinking) => thinking,
+            Err(message) => {
+                warn!(handle = %handle, thinking = %thinking, "run thinking pick failed: {message}");
+                rt.app.flash(message);
+                return Ok(rt.app.model_state());
+            }
+        };
+        let Some(runs) = rt.app.live_runs() else {
+            rt.app.flash(RUN_MODEL_NO_SESSION.into());
+            return Ok(rt.app.model_state());
+        };
+        let hub = &runs.hub;
+        let changed = hub
+            .resolve(hub.main(), handle)
+            .and_then(|to| hub.set_thinking(hub.main(), to, thinking));
+        match changed {
+            Ok(()) => {
+                rt.app.run_thinking_picked(handle, &thinking.to_string());
+                Ok(json!({
+                    "thinking": thinking.to_string(),
+                    "run": handle,
+                }))
+            }
+            Err(UnitError::UnknownRun | UnitError::NotReachable | UnitError::RecipientTerminal) => {
+                warn!(handle = %handle, thinking = %thinking, "run thinking pick failed: the run is not live");
+                rt.app.flash(RUN_NOT_LIVE.into());
+                Ok(rt.app.model_state())
+            }
+            Err(e) => {
+                warn!(handle = %handle, thinking = %thinking, error = %e, "run thinking pick failed");
+                rt.app.flash(e.to_string());
+                Ok(rt.app.model_state())
+            }
+        }
+    }
     /// Discovery landed or a provider was re-authenticated. Invalidating alone
     /// would leave the tabs on stale providers, so every session's spec builds
     /// again, one build per spec, and [`Self::land_slot`] moves the tabs over.

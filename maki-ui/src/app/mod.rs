@@ -166,7 +166,7 @@ const PLAN_FORM_ANSWER_WAIT: Duration =
 const PLAN_ACTION_ANSWER_WAIT: Duration =
     Duration::from_secs(PLAN_ROW_HANDLER_DEADLINE.as_secs() + PLAN_FORM_QUEUE_SLACK_SECS);
 const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs Anthropic Opus 4.6+ with an API key, or an eligible Codex model with a ChatGPT subscription";
-const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
+pub(crate) const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
 const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_PENDING_MSG: &str = "Fast mode: pending model discovery";
 const FAST_OFF_MSG: &str = "Fast mode: off";
@@ -874,7 +874,7 @@ impl App {
     }
 
     /// The handle of the native run whose tab is in front, when one is.
-    fn active_run_handle(&self) -> Option<String> {
+    pub(crate) fn active_run_handle(&self) -> Option<String> {
         self.native_tab(self.active_chat)
             .map(|run| run.handle.clone())
     }
@@ -900,6 +900,21 @@ impl App {
         chat.model_id = Some(spec.to_owned());
         let text = RUN_MODEL_SET.replace("{spec}", spec);
         self.flash(text);
+    }
+
+    /// A run's thinking pick landed: its tab shows the level from here on
+    /// and its next requests run on it. The pick reaches the run at its next
+    /// request boundary, mid-turn included.
+    pub(crate) fn run_thinking_picked(&mut self, handle: &str, thinking: &str) {
+        let Some(chat) = self
+            .chats
+            .iter_mut()
+            .find(|chat| chat.task_id().is_some_and(|id| id.as_ref() == handle))
+        else {
+            return;
+        };
+        chat.thinking_id = Some(thinking.to_owned());
+        self.flash(format!("Thinking: {thinking}"));
     }
 
     /// Keeps `RunsView` in step with the hub's run events, shells included.
