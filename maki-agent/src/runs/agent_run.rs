@@ -27,6 +27,8 @@ use crate::tools::test_support::stub_ctx;
 
 pub(super) const PARENT: &str = "PARENT-SCRIPT";
 pub(super) const CHILD: &str = "CHILD-TASK";
+/// A grandchild: the subagent a subagent spawned.
+pub(super) const GRAND: &str = "GRAND-TASK";
 /// A message cap that is clearly not the default, so a test proves it is in force.
 pub(super) const TEST_MAX_MESSAGE_BYTES: u32 = 64;
 
@@ -660,6 +662,65 @@ async fn one_shot_completes() {
         UnitState::Done(t) => assert_eq!(t.result.summary, "all done"),
         _ => unreachable!(),
     }
+}
+
+/// The same rule one level down: a subagent the subagent spawned is a
+/// background process too. The subagent parks while it runs, the parent is
+/// not told, and the subagent ends only after the child's report comes back
+/// and its own last turn ends.
+#[tokio::test]
+async fn a_subagent_with_a_live_child_subagent_does_not_end() {
+    let spawn_grand = tool_use(
+        "t1",
+        "spawn",
+        json!({"kind": "agent", "description": "grandkid", "prompt": GRAND, "one_shot": true}),
+    );
+    let (release, gate) = flume::bounded::<()>(1);
+    let script = Script::new(vec![
+        (
+            CHILD,
+            vec![
+                Step::Reply(spawn_grand),
+                Step::Reply(reply("delegated")),
+                Step::Reply(reply("final")),
+            ],
+        ),
+        (GRAND, vec![Step::Gate(gate, reply("kid done"))]),
+    ]);
+    let rig = rig(&script);
+    let ack = spawn(&rig, CHILD, json!({"one_shot": true})).await;
+    // The second request means the spawn call has returned.
+    await_requests(&script, CHILD, 2).await;
+    let kids = rig.hub.list(ack.id, Scope::Children);
+    assert_eq!(kids.len(), 1, "the subagent spawned one child");
+    let grand = kids[0].id;
+
+    // The turn ended with the child still running: the subagent parks, the
+    // child keeps working, and the parent is not told.
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(view.state.label(), "idle", "the subagent did not end");
+    assert!(
+        !rig.hub.get(grand).unwrap().state.is_done(),
+        "the child keeps running: {:?}",
+        rig.hub.get(grand).unwrap().state
+    );
+    assert!(
+        !rig.hub.claim_main_wake(),
+        "the parent is not told the subagent ended"
+    );
+
+    // The child finishes, its report wakes the subagent, and only the last
+    // turn ends it.
+    assert!(release.send(()).is_ok());
+    await_requests(&script, CHILD, 3).await;
+    let view = settle(&rig, ack.id).await;
+    assert_eq!(done_reason(&view), DoneReason::Completed);
+    assert!(
+        rig.hub.claim_main_wake(),
+        "the parent learns the subagent ended, once it did"
+    );
+    let view = settle(&rig, grand).await;
+    assert_eq!(done_reason(&view), DoneReason::Completed);
 }
 
 /// A subagent that ends its turn while a process it spawned is still running
