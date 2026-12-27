@@ -14694,6 +14694,40 @@ fn a_waiting_run_keeps_its_spinner() {
     assert_eq!(app.chats[idx].run.as_ref().unwrap().state, "running");
 }
 
+/// A subagent tab in front is the run's own tab: `/thinking` and `/model`
+/// route their picks to the run behind it.
+#[test]
+fn a_run_tab_in_front_is_the_one_picks_route_to() {
+    let mut app = streaming_app();
+    start_run(&mut app, RUN_A, "reader", None, true);
+    let idx = app.chat_of_task(RUN_A).expect("the run has a tab");
+    app.set_active_chat(idx);
+    assert_eq!(app.active_run_handle().as_deref(), Some(RUN_A));
+}
+
+/// A run's tab reads and picks its own thinking: the pick is rebased on the
+/// run's current level and clamped to its model, not the session's.
+#[test]
+fn a_run_tab_reads_its_own_thinking() {
+    let mut app = streaming_app();
+    start_run(&mut app, RUN_A, "reader", None, true);
+    let idx = app.chat_of_task(RUN_A).expect("the run has a tab");
+    app.set_active_chat(idx);
+    let state = app.focused_model_state();
+    assert_eq!(state["id"], app.state.model.id);
+    let pick = app.run_thinking_pick(RUN_A, "high").expect("a good level");
+    assert_eq!(pick.to_string(), "high");
+    app.run_thinking_picked(RUN_A, pick);
+    let state = app.focused_model_state();
+    assert_eq!(state["thinking"], "high");
+    assert_eq!(state["thinking_shown"], "high");
+    // The session's own thinking is the pick's neighbour, untouched.
+    assert_eq!(app.state.thinking, ThinkingConfig::Off);
+    // A blank toggles the run's level, not the session's.
+    let toggled = app.run_thinking_pick(RUN_A, "").expect("a toggle");
+    assert!(toggled != pick);
+}
+
 #[test]
 fn a_completed_one_shot_run_tab_takes_input() {
     let mut app = streaming_app();

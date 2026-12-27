@@ -48,12 +48,12 @@ use maki_providers::Timeouts;
 use maki_providers::model_registry;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, from_model};
-use maki_providers::{Message, Model, ModelTier, ThinkingConfig};
+use maki_providers::{Message, Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::{SESSIONS_DIR, StoredThinking, normalize_title};
+use maki_storage::sessions::{SESSIONS_DIR, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -75,7 +75,7 @@ use crate::app::shell::{ShellEvent, spawn_shell};
 use crate::app::tasks::TaskWatch;
 use crate::app::{
     App, Attention, Msg, Notification, QueuedMessage, RUN_MODEL_NO_SESSION, RUN_NOT_LIVE,
-    SubmitOutcome, THINKING_UNSUPPORTED_MSG, session_has_content, turn_response,
+    SubmitOutcome, session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -1978,7 +1978,7 @@ impl<'t> EventLoop<'t> {
     /// writes to.
     fn handle_model_request(&mut self, req: ModelRequest, reply_tx: oneshot::Sender<UiReply>) {
         let reply = match req {
-            ModelRequest::Get => Ok(self.focused_app().model_state()),
+            ModelRequest::Get => Ok(self.focused_app().focused_model_state()),
             ModelRequest::Available => {
                 let available = self.ctx.available_models.load();
                 Ok(json!(
@@ -2547,50 +2547,36 @@ impl<'t> EventLoop<'t> {
     /// was.
     fn apply_run_thinking(&mut self, idx: usize, handle: &str, thinking: &str) -> UiReply {
         let rt = &mut self.sessions[idx];
-        let parsed = StoredThinking::parse_setting(thinking)
-            .map_err(|e| e.to_string())
-            .and_then(|stored| {
-                rt.app
-                    .state
-                    .model
-                    .supports_thinking()
-                    .then_some(stored)
-                    .ok_or(THINKING_UNSUPPORTED_MSG.to_owned())
-            })
-            .map(ThinkingConfig::from);
-        let thinking = match parsed {
-            Ok(thinking) => thinking,
+        let pick = match rt.app.run_thinking_pick(handle, thinking) {
+            Ok(pick) => pick,
             Err(message) => {
                 warn!(handle = %handle, thinking = %thinking, "run thinking pick failed: {message}");
                 rt.app.flash(message);
-                return Ok(rt.app.model_state());
+                return Ok(rt.app.run_model_state(handle));
             }
         };
         let Some(runs) = rt.app.live_runs() else {
             rt.app.flash(RUN_MODEL_NO_SESSION.into());
-            return Ok(rt.app.model_state());
+            return Ok(rt.app.run_model_state(handle));
         };
         let hub = &runs.hub;
         let changed = hub
             .resolve(hub.main(), handle)
-            .and_then(|to| hub.set_thinking(hub.main(), to, thinking));
+            .and_then(|to| hub.set_thinking(hub.main(), to, pick));
         match changed {
             Ok(()) => {
-                rt.app.run_thinking_picked(handle, &thinking.to_string());
-                Ok(json!({
-                    "thinking": thinking.to_string(),
-                    "run": handle,
-                }))
+                rt.app.run_thinking_picked(handle, pick);
+                Ok(rt.app.run_model_state(handle))
             }
             Err(UnitError::UnknownRun | UnitError::NotReachable | UnitError::RecipientTerminal) => {
                 warn!(handle = %handle, thinking = %thinking, "run thinking pick failed: the run is not live");
                 rt.app.flash(RUN_NOT_LIVE.into());
-                Ok(rt.app.model_state())
+                Ok(rt.app.run_model_state(handle))
             }
             Err(e) => {
                 warn!(handle = %handle, thinking = %thinking, error = %e, "run thinking pick failed");
                 rt.app.flash(e.to_string());
-                Ok(rt.app.model_state())
+                Ok(rt.app.run_model_state(handle))
             }
         }
     }

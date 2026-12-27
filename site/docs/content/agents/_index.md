@@ -39,6 +39,7 @@ A subagent that ends its turn while a process it spawned is still running has no
 - `/stop <name|handle|all>` stops runs.
 - Typing in an agent's tab sends it a message; a finished agent is revived.
 - Each agent's tab has its own model: the tab names the model its run uses, and `/model` (or `Ctrl+L`) in that tab picks the model for that run's next turns. The pick is kept with the run, so a run revived after a restart comes back on it. The session's own model is unchanged.
+- The same tab picks its own thinking level: `/thinking` (or `M-t`) in that tab sets the level the run's next requests use, resolved at each request, so a pick made mid-turn reaches the next attempt. The pick is kept with the run, so a run revived after a restart comes back on it. The session's own thinking is unchanged.
 
 ## Headless mode
 

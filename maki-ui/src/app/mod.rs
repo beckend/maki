@@ -902,10 +902,94 @@ impl App {
         self.flash(text);
     }
 
+    /// The model a native run's tab reads for `/thinking` and `/model`: the
+    /// run's own when it named one and it still resolves, the session's
+    /// otherwise.
+    fn run_model(&self, chat: &Chat) -> Model {
+        chat.model_id
+            .as_deref()
+            .and_then(|spec| Model::from_spec(spec).ok())
+            .unwrap_or_else(|| self.state.model.clone())
+    }
+
+    /// The thinking level a run's tab reads: the run's own when its tab
+    /// picked one (or its spawn carried one), the session's otherwise, clamped
+    /// to the run's model.
+    fn run_thinking(&self, chat: &Chat, model: &Model) -> ThinkingConfig {
+        chat.opts
+            .as_ref()
+            .map(|opts| opts.thinking)
+            .unwrap_or(self.state.thinking)
+            .clamped(model)
+    }
+
+    /// The chat of the native run behind {handle}, when it has a tab.
+    fn run_chat(&self, handle: &str) -> Option<&Chat> {
+        self.chats
+            .iter()
+            .find(|chat| chat.task_id().is_some_and(|id| id.as_ref() == handle))
+    }
+
+    /// What `maki.model.get` hands to Lua in a native run's tab: the run's
+    /// model and thinking, not the session's.
+    pub(crate) fn run_model_state(&self, handle: &str) -> serde_json::Value {
+        let Some(chat) = self.run_chat(handle) else {
+            return self.model_state();
+        };
+        let model = self.run_model(chat);
+        let thinking = self.run_thinking(chat, &model);
+        let fast = chat.opts.as_ref().map_or(self.state.fast, |opts| opts.fast);
+        serde_json::json!({
+            "spec": model.spec(),
+            "id": model.id,
+            "provider": model.provider.to_string(),
+            "thinking": thinking.to_string(),
+            "thinking_shown": thinking.shown(&model).to_string(),
+            "thinking_options": model.thinking_options(),
+            "fast": fast,
+            "supports_thinking": model.supports_thinking(),
+            "supports_fast": model.supports_fast(),
+            "context_window": model.context_window,
+            "context_window_override": self.state.context_window,
+        })
+    }
+
+    /// What `maki.model.get` hands to Lua: the run's own state when a native
+    /// run's tab is in front, the session's otherwise.
+    pub(crate) fn focused_model_state(&self) -> serde_json::Value {
+        match self.active_run_handle() {
+            Some(handle) => self.run_model_state(&handle),
+            None => self.model_state(),
+        }
+    }
+
+    /// Parses a `/thinking` pick against the run behind {handle}: the run's
+    /// own current level is the base a blank toggles, and the run's model is
+    /// the one the level has to support and is clamped to.
+    pub(crate) fn run_thinking_pick(
+        &self,
+        handle: &str,
+        input: &str,
+    ) -> Result<ThinkingConfig, String> {
+        let Some(chat) = self.run_chat(handle) else {
+            return Err(RUN_MODEL_NO_SESSION.to_string());
+        };
+        let model = self.run_model(chat);
+        if !model.supports_thinking() {
+            return Err(THINKING_UNSUPPORTED_MSG.into());
+        }
+        let current = Some(self.run_thinking(chat, &model))
+            .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(&model))
+            .unwrap_or(ThinkingConfig::Off);
+        ThinkingConfig::parse(input.trim(), current)
+            .map(|thinking| thinking.clamped(&model))
+            .map_err(str::to_owned)
+    }
+
     /// A run's thinking pick landed: its tab shows the level from here on
     /// and its next requests run on it. The pick reaches the run at its next
     /// request boundary, mid-turn included.
-    pub(crate) fn run_thinking_picked(&mut self, handle: &str, thinking: &str) {
+    pub(crate) fn run_thinking_picked(&mut self, handle: &str, thinking: ThinkingConfig) {
         let Some(chat) = self
             .chats
             .iter_mut()
@@ -913,7 +997,11 @@ impl App {
         else {
             return;
         };
-        chat.thinking_id = Some(thinking.to_owned());
+        chat.thinking_id = Some(thinking.to_string());
+        // The tab reads this back whenever `/thinking` opens on it.
+        let mut opts = chat.opts.unwrap_or_default();
+        opts.thinking = thinking;
+        chat.opts = Some(opts);
         self.flash(format!("Thinking: {thinking}"));
     }
 
@@ -2109,12 +2197,14 @@ impl App {
         match self.command_palette.handle_key(key, &self.input_box.buffer) {
             CommandAction::Consumed => PaletteKey::Swallowed,
             CommandAction::Execute(cmd) => {
-                // `/model` in a native run's tab picks that run's model. Every
-                // other command acts on the session, so the main chat comes
-                // to front. Clear the box first, or the command would stay
-                // behind as the subagent chat's draft.
+                // `/model` and `/thinking` in a native run's tab pick for that
+                // run. Every other command acts on the session, so the main
+                // chat comes to front. Clear the box first, or the command
+                // would stay behind as the subagent chat's draft.
                 self.input_box.discard();
-                if !(cmd.name == "/model" && self.run_tab_takes_input()) {
+                let picks_for_run = self.run_tab_takes_input()
+                    && matches!(cmd.name.as_str(), "/model" | "/thinking");
+                if !picks_for_run {
                     self.set_active_chat(MAIN_CHAT);
                 }
                 PaletteKey::Handled(self.run_command(cmd, 0))
