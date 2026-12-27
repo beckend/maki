@@ -311,12 +311,177 @@ local COMPLEX_TYPES = {
   arithmetic_expansion = true,
 }
 
-local function is_complex(node)
-  if COMPLEX_TYPES[node:type()] then
+-- The tree and bash do not always agree: some substitutions stay plain text in
+-- the tree, and some tokens swallow the command that follows them. So we also
+-- read the source text and only trust the few places bash never expands. A
+-- false hit is one more prompt.
+local SUBSTITUTION_MARKERS = { "$(", "`", "<(", ">(" }
+
+-- In double quotes and heredoc bodies bash leaves `<(` and `>(` alone, and code
+-- like `Vec<(A, B)>` or `x=>(x)` is full of them.
+local QUOTED_MARKERS = { "$(", "`" }
+local QUOTED_TYPES = { string = true, string_content = true, heredoc_body = true, heredoc_content = true }
+
+-- Bash glues the next line onto a `$` and ends the command at a CRLF. The tree
+-- does neither.
+local MISREAD_LINE_BREAKS = { "$\\\n", "\\\r\n" }
+
+-- Bash ends these at a line break. The tree goes on when the next line starts
+-- with a backslash, or right after a lone `$`.
+local ONE_LINE_TYPES = {
+  command = true,
+  declaration_command = true,
+  unset_command = true,
+  redirected_statement = true,
+  file_redirect = true,
+  simple_expansion = true,
+}
+
+-- Here the next line is only text. The tree reads the start of a heredoc body as
+-- more words of the `> file` before it.
+local TEXT_PARENTS = { heredoc_redirect = true, string = true }
+
+-- Not all of their text has a child node.
+local PARTIAL_TEXT_TYPES = { string = true, heredoc_body = true, expansion = true }
+
+local PATTERN_TYPES = { regex = true, extglob_pattern = true }
+local QUOTE_PATTERN = "['\"]"
+
+-- Bash can end `${...}` at an earlier `}` than the tree and reads `'` inside
+-- `"${...}"` as plain text, so no quotes and nothing that starts a command.
+local PLAIN_EXPANSION_PATTERN = "^[^;&|<>()`'\n]*}$"
+
+-- `E`, `'E'`, `"E"` or `\E`, then the rest of the heredoc.
+local HEREDOC_PATTERN = "^%d*<<(%-?)[ \t]*(['\"\\]?)([%w_]+)(['\"]?)([ \t\n].*)$"
+
+-- What runs next to the heredoc, and may bring a second one.
+local HEREDOC_CHAIN_TYPES = { pipeline = true, ["&&"] = true, ["||"] = true }
+
+local function contains_any(text, needles)
+  for _, needle in ipairs(needles) do
+    if text:find(needle, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Left to right in pairs, so the backtick in `\\` + backtick stays live.
+local function strip_escapes(text)
+  return (text:gsub("\\(.)", function(char)
+    return char == "\n" and "" or " "
+  end))
+end
+
+-- `#` starts a comment only after a real blank, not in `\ #` or a joined line.
+local function is_comment_misread(node, source)
+  local _, _, start_byte = node:start()
+  return not ("\n\n" .. source:sub(start_byte - 1, start_byte)):find("[^\\][ \t\n]$")
+end
+
+-- Bash ends a heredoc at the first line that is only the delimiter. The tree
+-- also takes a line that starts with it, and reads `E>f` as one delimiter. When
+-- the body starts with a backslash, the tree has it as shell words, where a
+-- quote or a `#` would hide a substitution.
+local function is_heredoc_misread(node, source)
+  for child in node:iter_children() do
+    if HEREDOC_CHAIN_TYPES[child:type()] then
+      return true
+    end
+  end
+  local _, _, start_byte = node:start()
+  local _, _, end_byte = node:end_()
+  local text = (source .. "\n"):sub(start_byte + 1, end_byte + 1)
+  local dash, open, delimiter, close, body = text:match(HEREDOC_PATTERN)
+  if not delimiter or close ~= (open == "\\" and "" or open) then
+    return true
+  end
+  if open == "" then
+    -- This also holds the rest of the `<<E` line. Bash does run `<(` there, but
+    -- the tree shows it, so `is_complex` finds it.
+    body = strip_escapes(body)
+    if contains_any(body, QUOTED_MARKERS) then
+      return true
+    end
+  end
+  local indent = dash == "-" and "\t*" or ""
+  local _, stop = body:find("\n" .. indent .. delimiter .. "\n")
+  return stop ~= #body
+end
+
+-- `<<'E'`, `<<"E"` and `<<\E` turn off expansion, so the body is only text.
+local function is_quoted_heredoc_body(node, source)
+  if node:type() ~= "heredoc_body" then
+    return false
+  end
+  local redirect = node:parent()
+  if not redirect then
+    return false
+  end
+  for child in redirect:iter_children() do
+    if child:type() == "heredoc_start" then
+      return maki.treesitter.get_node_text(child, source):find("['\"\\]") ~= nil
+    end
+  end
+  return false
+end
+
+local function is_text_misread(node, kind, source)
+  local text = maki.treesitter.get_node_text(node, source)
+  if kind == "ansi_c_string" then
+    return text:find("'", 3, true) ~= #text
+  end
+  text = strip_escapes(text)
+  if kind == "expansion" then
+    return not text:find(PLAIN_EXPANSION_PATTERN)
+  end
+  if PATTERN_TYPES[kind] and (node:parent():type() == "command" or text:find(QUOTE_PATTERN)) then
+    return true
+  end
+  return contains_any(text, QUOTED_TYPES[kind] and QUOTED_MARKERS or SUBSTITUTION_MARKERS)
+end
+
+-- The commands that the tree hides as arguments of the line above them.
+local function swallowed_lines(node, source)
+  local lines = {}
+  if not ONE_LINE_TYPES[node:type()] or TEXT_PARENTS[node:parent():type()] then
+    return lines
+  end
+  local _, _, node_end = node:end_()
+  local previous_end
+  for child in node:iter_children() do
+    if previous_end then
+      local _, _, start_byte = child:start()
+      -- The line break can be part of the word itself.
+      local text_start = source:match("^%s*()", start_byte + 1)
+      if strip_escapes(source:sub(previous_end + 1, text_start - 1)):find("\n", 1, true) then
+        lines[#lines + 1] = source:sub(text_start, node_end)
+      end
+    end
+    _, _, previous_end = child:end_()
+  end
+  return lines
+end
+
+local function is_complex(node, source)
+  local kind = node:type()
+  if COMPLEX_TYPES[kind] or #swallowed_lines(node, source) > 0 then
+    return true
+  end
+  if kind == "raw_string" or is_quoted_heredoc_body(node, source) then
+    return false
+  end
+  if kind == "comment" then
+    return is_comment_misread(node, source)
+  end
+  if kind == "heredoc_redirect" and is_heredoc_misread(node, source) then
+    return true
+  end
+  if (node:child_count() == 0 or PARTIAL_TEXT_TYPES[kind]) and is_text_misread(node, kind, source) then
     return true
   end
   for child in node:iter_children() do
-    if is_complex(child) then
+    if is_complex(child, source) then
       return true
     end
   end
@@ -339,6 +504,15 @@ local WALK_THROUGH_TYPES = {
   list = true,
   pipeline = true,
   redirected_statement = true,
+}
+
+-- What counts as a command inside a block or a substitution. The words and
+-- quotes around it do not.
+local COMMAND_TYPES = {
+  command = true,
+  declaration_command = true,
+  test_command = true,
+  unset_command = true,
 }
 
 local function node_text(node, source)
@@ -490,13 +664,38 @@ local function file_tool_note(command, ctx)
   return #items > 0 and FILE_TOOL_NOTE:format(table.concat(items, ", ")) or nil
 end
 
+local collect_commands
+
+local function collect_nested(node, source, nested)
+  for _, line in ipairs(swallowed_lines(node, source)) do
+    nested[#nested + 1] = line
+  end
+  for child in node:iter_children() do
+    local kind = child:type()
+    if COMMAND_TYPES[kind] or WALK_THROUGH_TYPES[kind] then
+      for _, cmd in ipairs(collect_commands(child, source, nested)) do
+        nested[#nested + 1] = cmd
+      end
+    else
+      collect_nested(child, source, nested)
+    end
+  end
+end
+
 -- Anything we don't walk through becomes one scope, its own text. That covers
 -- plain commands and the block forms (`if`, `while`, subshells) we deliberately
 -- keep whole, plus any node type we never thought of, which is what we want:
--- an unknown node has to end up in front of the user, not get dropped.
-local function collect_commands(node, source)
+-- an unknown node has to end up in front of the user, not get dropped. The
+-- commands inside such a scope go to `nested`, for the deny rules.
+function collect_commands(node, source, nested)
   if not WALK_THROUGH_TYPES[node:type()] then
+    collect_nested(node, source, nested)
     local text = node_text(node, source)
+    -- `git () { rm x; }` starts like a `git` command, so a `git *` rule would
+    -- allow it.
+    if node:type() == "function_definition" and not text:find("^function%s") then
+      text = "function " .. text
+    end
     return text ~= "" and { text } or {}
   end
 
@@ -505,9 +704,10 @@ local function collect_commands(node, source)
     local kind = child:type()
     if child:named() and kind ~= "comment" then
       if REDIRECT_TYPES[kind] then
+        collect_nested(child, source, nested)
         redirects[#redirects + 1] = node_text(child, source)
       else
-        for _, cmd in ipairs(collect_commands(child, source)) do
+        for _, cmd in ipairs(collect_commands(child, source, nested)) do
           out[#out + 1] = cmd
         end
       end
@@ -552,16 +752,16 @@ local opts = maki.api.register_options(output_limits.extend({
   },
   background_on_timeout = {
     default = false,
-    desc = "Move a command that hits its timeout to the background instead of killing it. Applies to the main agent while background tasks are on; elsewhere the command is killed.",
+    desc = "Move a command that hits its timeout to the background instead of killing it. Main agent only, and only while background tasks are on.",
   },
   file_tool_note = {
     default = false,
-    desc = "Start the reply with a note naming the file tool when a plain `cat`, `head`, `tail`, `sed -n`, `grep`, `rg`, `find` or `ls` did what that tool does, so the model stops using bash to read and search files. The command still runs. The note also shows under the command's output.",
+    desc = "When the model reads or searches files with a plain `cat`, `grep`, `ls` or similar, add a note that names the file tool to use. The command still runs.",
   },
   background_log_bytes = {
     default = LOG_MAX_BYTES,
     min = 1024,
-    desc = "Size at which the output log of a command rotates to `.log.1`. A command gets a log once its output outgrows the reply or it moves to the background. Values above 1 GiB count as 1 GiB.",
+    desc = "Size at which the [output log](/docs/background-tasks/#bash-logs) of a command rotates to `.log.1`, at most 1 GiB.",
   },
 }))
 
@@ -597,15 +797,21 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() or is_complex(root) then
-      return { scopes = { command }, force_prompt = true }
+    local nested = {}
+    local segments = collect_commands(root, command, nested)
+    -- The tree may miss a command here, so only the user can allow the line, and
+    -- we ask about all of it. But yolo skips that question, so the commands we did
+    -- find go along for the deny rules.
+    if root:has_error() or contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
+      table.move(segments, 1, #segments, #nested + 1, nested)
+      return { scopes = { command }, force_prompt = true, deny_scopes = nested }
     end
-
-    local segments = collect_commands(root, command)
     if #segments == 0 then
       segments = { command }
     end
-    return { scopes = segments, force_prompt = false }
+    -- A deny rule only looks at how a scope starts, so it needs the `rm` inside a
+    -- loop on its own.
+    return { scopes = segments, force_prompt = false, deny_scopes = nested }
   end,
 
   header = function(input)

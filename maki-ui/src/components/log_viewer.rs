@@ -14,7 +14,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::components::keybindings::key;
 use crate::components::modal::Modal;
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{ModalScroll, Overlay};
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
@@ -129,6 +129,10 @@ impl LogViewer {
         }
     }
 
+    pub(crate) fn scroll_to(&mut self, row: u16) {
+        self.scroll.scroll_to(row);
+    }
+
     pub(crate) fn scroll(&mut self, delta: i32) {
         self.scroll.scroll(delta);
     }
@@ -171,7 +175,13 @@ impl LogViewer {
         let scroll = self.scroll.offset();
         frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
         if total > inner.height {
-            render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::LogViewer,
+                u32::from(total),
+                u32::from(scroll),
+            );
         }
         popup
     }

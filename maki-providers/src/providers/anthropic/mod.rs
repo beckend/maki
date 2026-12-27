@@ -70,7 +70,7 @@ const LONG_CONTEXT_NOTE: &str = r#"Add `-1m` to any Claude model, like `claude-s
 
 const BEDROCK_NOTE: &str = r#"#### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, you can point Maki at it instead of the direct Anthropic API. Set `CLAUDE_CODE_USE_BEDROCK=1` and Maki will route all Anthropic requests through Bedrock. The same models, the same features, just a different door.
+Set `CLAUDE_CODE_USE_BEDROCK=1` to send all Anthropic requests through AWS Bedrock. The env vars match Claude Code, so an existing Bedrock setup works as is.
 
 The region comes from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then your AWS profile, and falls back to `us-east-1`. Auth uses the first of these that is set:
 
@@ -80,9 +80,9 @@ The region comes from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then your AWS pro
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, useful behind a proxy that handles auth) |
 | AWS credentials | The AWS SDK's default chain: `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE` (static keys, SSO, `credential_process`, assumed roles, `aws login`), web identity, container and instance credentials |
 
-Temporary AWS credentials are refreshed 5 minutes before they expire. After `aws sso login`, the next request picks up the new session.
+Temporary AWS credentials refresh on their own. After `aws sso login`, the next request picks up the new session.
 
-You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROPIC_BEDROCK_BASE_URL`. These env var names match Claude Code, so if you were already using Bedrock there, the same setup works here."#;
+You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROPIC_BEDROCK_BASE_URL`."#;
 
 pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     slug: SLUG,
@@ -764,6 +764,12 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    const TOOL_BLOCK_END: &str = "\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\"}\n\
+\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
     const END_TURN: Canned = Canned::sse(
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
     );
@@ -1921,19 +1927,13 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         }
     }
 
-    #[test_case("{broken", "line 1" ; "malformed_json")]
-    #[test_case("null", NOT_AN_OBJECT ; "json_null")]
-    #[tokio::test]
-    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
-        partial_json: &str,
-        error: &str,
-    ) {
+    fn tool_call_sse(partial_json: &str, ending: &str) -> String {
         let delta = json!({
             "type": "content_block_delta",
             "index": 0,
             "delta": {"type": "input_json_delta", "partial_json": partial_json},
         });
-        let sse_data = [
+        [
             "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
@@ -1944,15 +1944,22 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
 event: content_block_delta\n\
 data: ",
             &delta.to_string(),
-            "\n\
-\n\
-event: content_block_stop\n\
-data: {\"type\":\"content_block_stop\"}\n\
-\n\
-event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+            "\n\n",
+            ending,
         ]
-        .concat();
+        .concat()
+    }
+
+    #[test_case("{broken", TOOL_BLOCK_END, "line 1" ; "malformed_json")]
+    #[test_case("null", TOOL_BLOCK_END, NOT_AN_OBJECT ; "json_null")]
+    #[test_case("{\"path\":", "", shared::UNFINISHED_TOOL_INPUT ; "cut_off_midway")]
+    #[tokio::test]
+    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
+        partial_json: &str,
+        ending: &str,
+        error: &str,
+    ) {
+        let sse_data = tool_call_sse(partial_json, ending);
 
         let (tx, _rx) = unbounded_channel();
         let resp = parse_sse(
@@ -1972,6 +1979,21 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
             "input error: {:?}",
             tools[0].3
         );
+    }
+
+    #[tokio::test]
+    async fn parse_sse_second_stop_keeps_the_tool_input() {
+        let sse_data = tool_call_sse(r#"{"path":"x"}"#, &TOOL_BLOCK_END.repeat(2));
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
+        let inputs: Vec<_> = resp.message.tool_uses().map(|(_, _, i)| i).collect();
+        assert_eq!(inputs, [&json!({"path": "x"})]);
     }
 
     #[tokio::test]

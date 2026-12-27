@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use futures::FutureExt;
 use maki_config::ModelPolicy;
 use maki_providers::model::ModelTier;
 use maki_providers::provider::{self, Provider};
@@ -1089,7 +1090,7 @@ impl Driver {
             }
         };
         self.run.end_turn();
-        while let Ok(envelope) = rx.try_recv() {
+        while let Some(envelope) = rx.recv().now_or_never().flatten() {
             self.forward(envelope);
         }
         if let Some(hub) = self.hub() {

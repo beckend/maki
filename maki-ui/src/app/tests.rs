@@ -5,9 +5,11 @@ use super::*;
 use crate::AppSession;
 use crate::agent::shared_queue;
 use crate::app::tasks::{TaskParent, TaskStatus};
-use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
+use crate::chat::{
+    CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
+};
 use crate::components::btw_modal::BtwEvent;
-use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
+use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
@@ -16,6 +18,8 @@ use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
+use crate::components::scrollbar::ScrollOwner;
+use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
@@ -81,6 +85,7 @@ use ratatui::style::{Modifier, Style};
 use std::env;
 use std::fs;
 use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -130,9 +135,12 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
-const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
+const PROMPT_ERROR: &str = "API error (400)";
+/// The task plugin puts its own words before the error of the prompt.
+const FAILED_LEAD: &str = "sub-agent error: ";
+const FAILED_REASON: &str = "sub-agent error: API error (400)";
 const THINKING_OPTIONS: &str = "thinking_options";
 const THINKING_SHOWN: &str = "thinking_shown";
 const FIXED_ADAPTIVE_PROVIDER: &str = "xai";
@@ -476,6 +484,8 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
         subsidised_list_cost: None,
         context_size: None,
         context_window: 0,
+        duration_ms: 0,
+        ttft_ms: None,
     }))
 }
 
@@ -1102,6 +1112,26 @@ fn cmd(cmdline: &str) -> ParsedCommand {
 
 fn type_slash(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Char('/'))));
+}
+
+#[test]
+fn late_lua_command_owes_one_frame_for_an_unmatched_query() {
+    let mut app = app_without_splash();
+    let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+    app.command_palette = CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), reader);
+    app.input_box.buffer.set_value(RUNNING_PLUGIN_COMMAND);
+    assert!(!palette_open(&mut app));
+
+    assert_owes_one_frame(&mut app, || {
+        writer.publish(vec![LuaCommandInfo {
+            name: RUNNING_PLUGIN_COMMAND.into(),
+            description: String::new().into(),
+            plugin: RUNNING_PLUGIN.into(),
+            reach: only(Permission::Run),
+            max_args: 0,
+        }]);
+    });
+    assert!(palette_open(&mut app));
 }
 
 #[test]
@@ -2872,6 +2902,55 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
+fn report_failure(app: &mut App, reason: &str) {
+    let control = app.chats[1].control.clone().unwrap();
+    let reply = format!("{reason}\npartial answer");
+    control.report(Err(reply), Some(reason.into()));
+}
+
+/// No `ToolDone` ever reaches the tab of a batch child, so the close is its
+/// only chance to say why it failed. A plugin task may fail with no failed
+/// prompt before it, say on a missing summary, so its close must say it too.
+#[test_case(app_with_subagent, |app| close_subagent_transcript(app, TASK_ID) ; "tool_task")]
+#[test_case(app_with_plugin_task, |app| plugin_event(app, AgentEvent::StreamClosed) ; "plugin_task")]
+fn reported_error_ends_the_tab(start: fn() -> App, close: fn(&mut App)) {
+    let mut app = start();
+    report_failure(&mut app, FAILED_REASON);
+    close(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
+/// A huge error is cut in its bubble, and must still be known as the same one.
+#[test_case(PROMPT_ERROR.into() ; "short")]
+#[test_case(PROMPT_ERROR.repeat(ERROR_BUBBLE_MAX_CHARS) ; "cut")]
+fn an_error_the_prompt_already_showed_is_not_repeated(prompt_error: String) {
+    let mut app = app_with_plugin_task();
+    plugin_event(
+        &mut app,
+        AgentEvent::Error {
+            message: prompt_error.clone(),
+            auth: false,
+            totals: RunTotals::default(),
+        },
+    );
+    let shown = app.chats[1].message_count();
+    report_failure(&mut app, &format!("{FAILED_LEAD}{prompt_error}"));
+    plugin_event(&mut app, AgentEvent::StreamClosed);
+    assert_eq!(app.chats[1].message_count(), shown);
+    assert!(app.chats[1].last_message_text().starts_with(FAILED_LEAD));
+}
+
+#[test]
+fn reload_keeps_why_a_task_failed() {
+    let mut app = app_with_subagent();
+    report_failure(&mut app, FAILED_REASON);
+    close_subagent_transcript(&mut app, TASK_ID);
+    reload(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
 #[test_case(false, DONE_TEXT,  &DisplayRole::Done  ; "batch_subagent_success")]
 #[test_case(true,  ERROR_TEXT, &DisplayRole::Error ; "batch_subagent_failure")]
 fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role: &DisplayRole) {
@@ -3188,6 +3267,95 @@ fn mouse_up_clears_edge_scroll() {
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 10, 1));
     let state = app.selection_state.as_ref().unwrap();
     assert!(state.is_pending_copy());
+}
+
+const SCROLLBAR_AREA: Rect = Rect::new(79, 0, 1, 20);
+const SCROLLBAR_MAX_SCROLL: u32 = 100;
+
+fn app_on_scrollbar(thumb: RangeInclusive<u16>) -> App {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().enable_auto_scroll();
+    app.scroll_targets = vec![scrollbar_test::target(
+        ScrollOwner::Messages,
+        SCROLLBAR_AREA,
+        SCROLLBAR_MAX_SCROLL,
+        thumb,
+    )];
+    app
+}
+
+fn press_scrollbar(app: &mut App, row: u16) {
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        SCROLLBAR_AREA.x,
+        row,
+    ));
+}
+
+#[test]
+fn a_click_beside_the_thumb_selects_text() {
+    let mut app = app_on_scrollbar(18..=19);
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(
+        app.selection_state.is_some(),
+        "the track is invisible, so it takes no click"
+    );
+}
+
+#[test]
+fn a_modal_hides_the_thumb_from_the_mouse() {
+    let mut app = app_on_scrollbar(18..=19);
+    app.usage_modal.toggle();
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(app.active_chat().auto_scroll());
+}
+
+#[test]
+fn pressing_the_thumb_does_not_jump() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    assert!(app.scrollbar_drag.is_some());
+    assert!(app.active_chat().auto_scroll());
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_and_release_ends_the_drag() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    assert!(!app.active_chat().auto_scroll());
+
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn scrollbar_drag_does_not_start_a_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 0));
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn a_thumb_press_after_a_lost_release_ends_the_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
+    press_scrollbar(&mut app, 9);
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn a_press_after_a_lost_scrollbar_release_selects_text() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+    assert_eq!(drag_end(&app), (RowPos::At(10), 20));
 }
 
 #[test]
@@ -4819,17 +4987,11 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-/// The tab always knows its model, the row names only what is news: the id
-/// under the parent's provider (`anthropic`), the spec under another.
-#[test_case(None, None ; "parent_model_is_not_annotated")]
-#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
-#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
-fn resolve_or_create_chat_sets_model_id_and_annotation(
-    subagent_spec: Option<&str>,
-    expected: Option<&str>,
-) {
+/// The parent's own model too, which the row once left out.
+#[test]
+fn a_task_row_and_its_tab_name_the_model() {
     let mut app = test_app();
-    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
+    let model = app.state.model.spec();
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(tool_start(TASK_ID, "task")));
@@ -4843,7 +5005,7 @@ fn resolve_or_create_chat_sets_model_id_and_annotation(
 
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
-    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), Some(model.as_str()));
 }
 
 #[test]
@@ -4915,6 +5077,37 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
         .session_mut()
         .push_message(Message::user("hello".into()));
     assert!(!chatted.is_blank());
+
+    let mut shelled = test_app();
+    shelled.checkpoint();
+    assert!(shelled.is_blank());
+    let id = shelled.shell.reserve_id();
+    assert!(!shelled.is_blank());
+    shelled.handle_shell_event(shell_done(&id));
+    assert!(!shelled.is_blank());
+}
+
+fn shell_done(id: &str) -> shell::ShellEvent {
+    shell::ShellEvent::Done {
+        id: id.to_owned(),
+        command: "true".into(),
+        output: String::new(),
+        is_error: false,
+        visible: true,
+    }
+}
+
+#[test]
+fn shell_output_does_not_follow_into_a_new_session() {
+    let mut app = test_app();
+    let finished = app.shell.reserve_id();
+    let running = app.shell.reserve_id();
+    app.handle_shell_event(shell_done(&finished));
+
+    app.reset_session();
+    app.handle_shell_event(shell_done(&running));
+
+    assert!(app.shell.drain_results().is_empty());
 }
 
 #[test]
@@ -4987,6 +5180,49 @@ fn restore_resumed_session_flushes_queued_messages_and_round_trips() {
 
     app.checkpoint();
     assert_eq!(app.state.session.meta.queued_messages, ["q1", "q2"]);
+}
+
+/// A process start sends nothing by itself, Enter does. A queued image without
+/// text is stored empty and leaves no gap behind.
+#[test_case(None,          &["q1", "q2"], "q1\n\nq2"           ; "several_prompts")]
+#[test_case(Some("draft"), &["q1"],       "draft\n\nq1"        ; "after_the_draft")]
+#[test_case(None,          &["", "q1"],   "q1"                 ; "an_image_without_text")]
+fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], expected: &str) {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user(RESUMED_PROMPT.into()));
+    session.meta.input_draft = draft.map(Into::into);
+    session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
+    let mut tab = tmp_tab(session);
+
+    tab.hold_queued_prompts();
+    let mut app = spawned_app(tab, test_permissions(false));
+    app.restore_resumed_session();
+
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let [Action::SendMessage(input)] = actions.as_slice() else {
+        panic!("Enter sends the held prompts");
+    };
+    assert_eq!(input.message, expected);
+}
+
+/// A plugin may have queued the prompt, so Enter must not run it as the user's
+/// shell line, and it must not clear what is known about the draft.
+#[test_case(None,                         SHELL_LINE => Some(StoredWriters::Agent)   ; "a_shell_line")]
+#[test_case(None,                         PLAIN_LINE => None                         ; "a_message")]
+#[test_case(Some(StoredWriters::Unknown), PLAIN_LINE => Some(StoredWriters::Unknown) ; "a_draft_a_plugin_wrote")]
+fn held_prompts_keep_their_writers(
+    draft: Option<StoredWriters>,
+    queued: &str,
+) -> Option<StoredWriters> {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.meta.input_draft = draft.map(|_| TYPED_DRAFT.into());
+    session.meta.input_draft_writers = draft;
+    session.meta.queued_messages = vec![queued.into()];
+    let mut tab = tmp_tab(session);
+    tab.hold_queued_prompts();
+    tab.session.meta.input_draft_writers
 }
 
 const LOST_ID: &str = "toolu_lost";
@@ -7099,6 +7335,30 @@ fn a_normal_binding_rests_while_typing_and_fires_in_normal_mode() {
     assert_eq!(app.input_box.buffer.value(), "j");
 }
 
+/// {bound} lists the modes a plugin binds `<C-h>` in. The app is in insert
+/// mode, so a normal mode binding is not active.
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, &[], KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, INSERT, KeyCode::Char('h'), KeyModifiers::CONTROL ; "bound_ctrl_h_stays")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, NORMAL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_bound_in_another_mode_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), INSERT, KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::NONE, &[], KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), &[], KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
+#[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, &[], KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
+fn backspace_unless_bound_cases(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    bound: &[InputMode],
+    want_code: KeyCode,
+    want_modifiers: KeyModifiers,
+) {
+    let mut app = test_app();
+    let ctrl_h = plugin_key(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    let _probe = install_binding(&mut app, bound, ctrl_h);
+
+    let got = app.backspace_unless_bound(KeyEvent::new(code, modifiers));
+    assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
+}
+
 fn type_keys(app: &mut App, text: &str) {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -7916,6 +8176,22 @@ fn fallback_is_dropped_once_the_keyboard_moved() {
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
+/// `win:hide()` keeps the focus, like the question form hidden to read the
+/// chat. A binding that falls back there must still type into the input.
+#[test]
+fn a_fallback_skips_a_hidden_focused_window() {
+    let (mut app, probe) = app_binding(KeyCode::Char('a'));
+    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+    let _ = app.float_mgr.drain_commands();
+
+    let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
+    app.keybind_fallback(pressed.id());
+
+    assert!(!took_a_key(&mut events));
+    assert_eq!(app.input_box.buffer.value(), "a");
+}
+
 #[test]
 fn a_paste_binding_gets_the_text_and_its_fallback_pastes_it() {
     const MULTILINE: &str = "line one\nline two";
@@ -8697,6 +8973,76 @@ fn a_submitted_slash_command_runs_like_enter() {
     app.submit_input(req, TEST_AREA).unwrap();
     assert!(app.help_modal.is_open());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+const TYPED_COMMAND: &str = "/btw why";
+const WRITTEN_BY_PLUGIN: &str = "/usage";
+const AN_EARLIER_PROMPT: &str = "an earlier prompt";
+
+/// A command the user typed comes back on ↑, since its arguments can hold the
+/// whole prompt, and ↑ keeps walking the history past it.
+#[test]
+fn a_command_runs_into_history() {
+    let mut app = test_app();
+    let mut history = InputHistory::default();
+    history.push(AN_EARLIER_PROMPT.to_owned());
+    app.input_box.set_history(history);
+    type_keys(&mut app, TYPED_COMMAND);
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), AN_EARLIER_PROMPT);
+}
+
+/// The palette matches loosely, so what was typed can run another row the next
+/// time. History gets the command that ran.
+#[test_case("/bt why", "/btw", "/btw why" ; "args")]
+#[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
+fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
+    typed: &str,
+    picked: &str,
+    recalled: &str,
+) {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, typed);
+    for _ in BUILTIN_COMMANDS {
+        let target = app.command_palette.enter_target(&app.input_box.buffer);
+        if target.as_deref() == Some(picked) {
+            break;
+        }
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    press_enter(&mut app).unwrap();
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// Without arguments there is nothing to get back, and `/exit` on top of the
+/// history would be the first thing ↑ shows in the next session.
+#[test]
+fn a_command_without_arguments_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, "/exit");
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
+}
+
+/// A command a plugin wrote stays out of the history, as on a submit.
+#[test]
+fn a_command_a_plugin_wrote_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    write_as(&mut app, WRITTEN_BY_PLUGIN, named(only(Permission::Input)));
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A plugin's submit needs what doing the same thing directly needs. Holding
@@ -9988,6 +10334,16 @@ fn a_key_an_unfocused_popup_claimed_never_reaches_the_chat_input() {
     assert!(actions.is_empty(), "no turn was sent");
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
     assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+}
+
+#[test]
+fn a_ctrl_h_a_popup_claimed_is_not_a_backspace() {
+    let mut app = test_app();
+    let (_events, _cmd_tx) =
+        open_claiming_popup(&mut app, KeyCode::Char('h'), KeyModifiers::CONTROL);
+
+    let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    assert_eq!(app.backspace_unless_bound(ctrl_h), ctrl_h);
 }
 
 /// Everything the popup did not claim is still the chat input's, which is the
@@ -13100,6 +13456,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         started_at: None,
         ended_at: None,
         run: None,
+        error: None,
     }]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
@@ -14848,6 +15205,7 @@ fn a_remembered_run_keeps_its_kind() {
         cost: None,
         started_at: None,
         ended_at: None,
+        error: None,
         run: Some(run),
     };
     let spec = maki_agent::runs::spec_for(

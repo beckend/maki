@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::future::pending;
 use std::pin::pin;
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +67,13 @@ const SUMMARY_OUTPUT_BUDGET: u32 = 16_384;
 /// llama.cpp server started with `n_ctx 4096` summarized itself before every
 /// single turn.
 const MAX_RESERVED_PERCENT: u32 = 50;
+/// Ceiling on the kept tail, as a share of `usable`. A tail that eats the room
+/// on a small window keeps the next prompt over the threshold, so every turn
+/// reads as a new compaction.
+const MAX_TAIL_PERCENT: u32 = 25;
+/// The synthetic user message between the summary and an assistant-led tail,
+/// keeping the roles alternating after the head's assistant message.
+const TAIL_BRIDGE: &str = "Here are the most recent messages, kept verbatim:";
 /// A layer only needs a taste of each result to judge it. Shipping a 40 KB
 /// build log to Lua for every result of a long session would cost more than
 /// the layer saves. `bytes` still tells the full size.
@@ -175,11 +183,16 @@ impl CompactTrigger {
                 <= u64::from(model.context_window)
     }
 
-    /// Auto spends the gauge's one defer. Requested goes back to `requeue`
-    /// with `deferred` set.
-    pub(super) fn defer(self, gauge: &mut ContextGauge, requeue: Option<&SessionMailbox>) {
+    /// Auto spends the gauge's one defer, recording the `usable` budget it was
+    /// spent under. Requested goes back to `requeue` with `deferred` set.
+    pub(super) fn defer(
+        self,
+        gauge: &mut ContextGauge,
+        requeue: Option<&SessionMailbox>,
+        usable: u32,
+    ) {
         match self {
-            Self::Auto => gauge.mark_deferred(),
+            Self::Auto => gauge.mark_deferred(usable),
             Self::Requested(request) => {
                 if let Some(mailbox) = requeue {
                     mailbox.requeue_compact(CompactRequest {
@@ -363,6 +376,8 @@ pub(super) struct Compacted {
     chosen: Chosen,
     /// `history[..summarized]` is what the result replaces.
     summarized: usize,
+    /// The last `carry_len` messages are input no turn has answered yet.
+    carry_len: usize,
     duration: Duration,
 }
 
@@ -378,9 +393,14 @@ pub(super) enum After {
 /// session is whole again, so a closed channel can never leave it without
 /// its frame.
 pub(super) struct Landed {
-    /// Messages ahead of the carried input: the result, then the
-    /// post-compaction instructions.
+    /// Messages ahead of the kept tail and the carried input: the result,
+    /// then the post-compaction instructions. A rollback goes back this far.
     pub lead: usize,
+    /// Where input no turn has answered starts: past the kept tail, which
+    /// the next request puts in front of the model, so a later compaction
+    /// may summarize it. The carried input ahead of it stays carried until
+    /// a turn answers it.
+    pub carry_from: usize,
     continued: Option<String>,
     done: AgentEvent,
 }
@@ -419,11 +439,73 @@ impl Replaced<'_> {
     }
 }
 
+/// The index where a verbatim tail may begin: walk backwards from the newest
+/// message until `keep` tokens are covered, then snap forward to the first
+/// message that can open the kept region. The message that pushes the walk
+/// past `keep` is left out, so one large message cannot make the tail
+/// outgrow the budget. A `keep` of 0, a budget over the whole transcript, or
+/// a window with no seam leaves no tail and keeps the old behavior.
+fn recent_cut(transcript: &[Message], keep: u32) -> usize {
+    if keep == 0 {
+        return transcript.len();
+    }
+    let mut spent: u32 = 0;
+    let mut walked = transcript.len();
+    for (at, message) in transcript.iter().enumerate().rev() {
+        spent = spent.saturating_add(estimate_message_tokens(slice::from_ref(message)));
+        walked = at;
+        if spent >= keep {
+            break;
+        }
+    }
+    // A tail covering the whole transcript would only add a summary on top of
+    // the history it summarizes.
+    if walked == 0 {
+        return transcript.len();
+    }
+    // The crossing message can be far larger than the room the walk had
+    // left. When it pushed the walk past `keep`, the search starts after it,
+    // so the tail stays under the budget.
+    let from = if spent > keep { walked + 1 } else { walked };
+    // A window of nothing but tool results has no seam and keeps no tail.
+    (from..transcript.len())
+        .find(|&at| opens_segment(&transcript[at]))
+        .unwrap_or(transcript.len())
+}
+
+/// Whether a message can open the kept region: any message but a tool result
+/// or host bookkeeping. A result at the seam would lose its call to the
+/// summary, and an assistant message is fine because the head's bridge restores
+/// the alternation. Context updates are dropped from the carried part anyway,
+/// and a synthetic nudge at the seam would open the tail with it.
+fn opens_segment(message: &Message) -> bool {
+    !message.is_context_update()
+        && message.display_text.as_deref() != Some("")
+        && !message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+/// The tail budget for this compaction: none on an overflow, which must dig the
+/// session out, and never more than a share of the room, so a small window does
+/// not keep a tail that eats it.
+fn tail_budget(steer: &CompactSteer, usable: u32, config: &AgentConfig) -> u32 {
+    if steer.reason == CompactReason::Overflow {
+        return 0;
+    }
+    config
+        .compaction_keep_recent
+        .min(percent_of(usable, MAX_TAIL_PERCENT))
+}
+
 /// Runs the `agent.compact` chain, or the host's own summary, over the head
 /// of `history`, and changes nothing: [`land`] installs the result.
 ///
-/// The last `carry_len` messages are held out of the summary and carried after
-/// it, so input no turn has answered yet survives verbatim.
+/// The tail held out of the summary is the newer of two protections: the last
+/// `carry_len` messages, so input no turn has answered yet survives verbatim,
+/// and the recent window `config.compaction_keep_recent` covers, so the model
+/// keeps the last messages for context.
 ///
 /// `frame` is the frame the landing will install, so a result is measured
 /// against the prompt it will really go out under.
@@ -439,8 +521,9 @@ pub(super) async fn compact_history(
     summarizer.event_tx.send(AgentEvent::CompactionStarted)?;
     let session_model = summarizer.hooks.model;
     let transcript = Arc::clone(&history.snapshot().messages);
-    let summarized = transcript.len().saturating_sub(carry_len);
     let usable = usable(session_model, config);
+    let summarized = recent_cut(&transcript, tail_budget(steer, usable, config))
+        .min(transcript.len().saturating_sub(carry_len));
     let (link, calls) = CompactLink::new();
     let job = CompactJob {
         reason: steer.reason,
@@ -475,6 +558,7 @@ pub(super) async fn compact_history(
     Ok(Compacted {
         chosen,
         summarized,
+        carry_len,
         duration,
     })
 }
@@ -528,19 +612,25 @@ pub(super) fn land(
                 input_tokens,
             },
         summarized,
+        carry_len,
         duration,
     } = compacted;
+    let old = history.as_slice();
     let (mut messages, lead) = rebuild_history(
         result.messages,
-        history.as_slice(),
+        old,
         summarized,
         config.post_compaction_instructions.as_deref(),
         author.as_deref(),
     );
+    let unanswered = &old[old.len().saturating_sub(carry_len)..];
+    let carry_from = rebuilt_start(unanswered, &messages, lead);
+    let prompt_start = rebuilt_start(history.since_prompt(), &messages, lead);
     // An unanswered prompt says what to do next better than the generic
-    // nudge, so it stands in for it. A layer's own words still go in.
+    // nudge, so it stands in for it. A layer's own words still go in. A kept
+    // tail is no longer carried input, so the resume lands beside it.
     let tail = match after {
-        After::Run if messages.len() == lead => Some(continue_message(
+        After::Run if messages.len() == carry_from => Some(continue_message(
             result.resume.as_deref().unwrap_or(FALLBACK_RESUME),
             continue_text.as_deref(),
         )),
@@ -551,7 +641,7 @@ pub(super) fn land(
     // is a floor on the size before, and the only number a gauge that has not
     // seen a turn yet can offer.
     let context_size_before = gauge.size().max(input_tokens.unwrap_or(0));
-    history.restart(messages, frame);
+    history.restart(messages, frame, prompt_start);
     // The measurement the gauge holds describes the transcript that was just
     // summarized away, so what is left is all it may count.
     if let Some((system, tools)) = history.request_prefix() {
@@ -562,6 +652,7 @@ pub(super) fn land(
     }
     Landed {
         lead,
+        carry_from,
         continued: continue_text,
         done: AgentEvent::CompactionDone {
             context_size_before,
@@ -1134,11 +1225,12 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 
 /// Rebuild the transcript after a compaction: the result, its last message
 /// marked as the head it wrote, then the tail that was not summarized, which
-/// carries no mark. Returns the new list and the length of its head, so the
-/// caller can report how many messages carried over. Context updates are
-/// dropped here, as [`History::restart`] would, so the counts hold. A layer
-/// may cut between a tool call and its result. No provider takes that, so
-/// the head is paired before it lands.
+/// carries no mark. Returns the new list and the length of its head. Context
+/// updates are dropped here, as [`History::restart`] would, so the counts
+/// hold. A layer may cut between a tool call and its result. No provider takes
+/// that, so the head is paired before it lands. A tail that opens with an
+/// assistant message gets a synthetic user bridge between it and the head, so
+/// the roles alternate.
 ///
 /// The head carries the first kept message's stamp, not "now". It is followed
 /// by the carried tail, whose stamps predate the summary call that just
@@ -1176,17 +1268,41 @@ fn rebuild_history(
         normalize(post_compaction_instructions)
             .map(|text| stamp(Message::synthetic(text.to_owned()))),
     );
+    // The carried part gets the same pairing as the head. The seam keeps a
+    // tail cut clean, but the carry can begin wherever unanswered input
+    // starts, and a provider rejects a result whose call is gone.
+    let mut carried: Vec<Message> = history[summarized..]
+        .iter()
+        .filter(|m| !m.is_context_update())
+        .map(|msg| Message {
+            compaction: None,
+            ..msg.clone()
+        })
+        .collect();
+    pair_tool_calls(&mut carried);
+    // The head ends with the summary's assistant message, so an assistant-led
+    // tail needs a user message between the two. The bridge is part of the
+    // head, so the next compaction summarizes it away.
+    let needs_bridge = new_history
+        .last()
+        .is_some_and(|last| matches!(last.role, Role::Assistant))
+        && carried
+            .first()
+            .is_some_and(|first| matches!(first.role, Role::Assistant));
+    if needs_bridge {
+        new_history.push(stamp(Message::synthetic(TAIL_BRIDGE.to_owned())));
+    }
     let lead = new_history.len();
-    new_history.extend(
-        history[summarized..]
-            .iter()
-            .filter(|m| !m.is_context_update())
-            .map(|msg| Message {
-                compaction: None,
-                ..msg.clone()
-            }),
-    );
+    new_history.extend(carried);
     (new_history, lead)
+}
+
+/// Where `tail`, the end of the old transcript, starts in the `rebuilt` one.
+/// Counted from the end, without the context updates [`rebuild_history`]
+/// drops. Never inside the head, even when part of `tail` was summarized.
+fn rebuilt_start(tail: &[Message], rebuilt: &[Message], lead: usize) -> usize {
+    let kept = tail.iter().filter(|m| !m.is_context_update()).count();
+    rebuilt.len().saturating_sub(kept).max(lead)
 }
 
 /// Reports the summary turn and pairs the question with its answer, text
@@ -1208,8 +1324,14 @@ fn finish_compact(
     let Answered {
         mut response,
         squeezed,
+        duration_ms,
+        ttft_ms,
         ..
     } = answered;
+    if response.stop_reason == Some(StopReason::Refusal) {
+        // As in a turn, what came before the refusal is void.
+        response.message.content.clear();
+    }
     let called_tools = response.message.has_tool_calls();
     response
         .message
@@ -1252,6 +1374,8 @@ fn finish_compact(
         subsidised_list_cost: model.subsidised_list_cost(&response.usage, opts.fast),
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
+        duration_ms,
+        ttft_ms,
     })));
     // Swapping the history for a summary the model never finished would
     // throw the session away for nothing.
@@ -1598,6 +1722,7 @@ mod tests {
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
     use maki_storage::id::{MakiId, SessionRef};
+    use maki_storage::sessions::{SealedBy, SessionClaim};
     use maki_storage::usage::{UsageLog, usage_scan};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1612,6 +1737,7 @@ mod tests {
     use crate::agent::hook::testing::{script, script_compact};
     use crate::agent::testing::{default_model, text_response};
     use crate::cancel::CancelToken;
+    use crate::session::StoredSession;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
@@ -1689,6 +1815,42 @@ mod tests {
         assert_eq!(head_end.compaction.as_ref().map(|m| m.len), Some(lead));
         assert!(!head_end.has_tool_calls(), "{rebuilt:?}");
         assert_tool_results_have_calls(&rebuilt);
+    }
+
+    const UNANSWERED: &str = "unanswered";
+
+    /// The kept tail is in front of the model by the next request, so it
+    /// leaves the carry. The input no turn has answered stays carried.
+    #[test]
+    fn rebuild_history_keeps_only_the_unanswered_part_carried() {
+        let history = vec![
+            Message::user("summarized".into()),
+            Message::user("kept tail".into()),
+            Message::user(UNANSWERED.into()),
+        ];
+        let result = vec![
+            Message::user(SUMMARY_QUESTION.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "the summary".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        // The cut kept the last two messages, but only the last one is input
+        // no turn has answered.
+        let (rebuilt, lead) = rebuild_history(result, &history, 1, None, None);
+        let carry_from = rebuilt_start(&history[2..], &rebuilt, lead);
+
+        assert_eq!(lead, 2);
+        assert_eq!(
+            rebuilt.len(),
+            4,
+            "the head, the tail and the unanswered input"
+        );
+        assert_eq!(carry_from, 3, "the carry resumes at the unanswered input");
+        assert!(contains_text(&rebuilt[carry_from..], UNANSWERED));
     }
 
     const CONFIG_EXTRA: &str = "Record anything that belongs in plan.md";
@@ -1874,6 +2036,7 @@ mod tests {
         history: &mut History,
         carry_len: usize,
         session_id: Option<&SessionRef>,
+        config: &AgentConfig,
     ) {
         let registry = ToolRegistry::new();
         let model = default_model();
@@ -1884,7 +2047,7 @@ mod tests {
             provider,
             history,
             &test_hooks(&registry, session_id, &model, &cancel),
-            &AgentConfig::default(),
+            config,
             CompactSteer::manual(),
             carry_len,
             &RunLedger::default(),
@@ -2084,6 +2247,7 @@ mod tests {
     enum Reply {
         Overflow,
         Empty,
+        RefusedMidway,
         Summary,
         ToolCall,
     }
@@ -2103,6 +2267,10 @@ mod tests {
                 usage,
                 stop_reason: Some(StopReason::MaxTokens),
                 ..Default::default()
+            }),
+            Reply::RefusedMidway => Ok(StreamResponse {
+                usage,
+                ..text_response(StopReason::Refusal)
             }),
             Reply::Summary => Ok(StreamResponse {
                 usage,
@@ -2135,6 +2303,8 @@ mod tests {
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
+    #[test_case(&[Reply::RefusedMidway, Reply::Summary], true ; "refused_midway_then_summary")]
+    #[test_case(&[Reply::RefusedMidway, Reply::RefusedMidway], false ; "refused_midway_twice_fails")]
     #[test_case(&[Reply::ToolCall, Reply::Summary], true ; "tool_call_then_summary")]
     #[test_case(&[Reply::ToolCall, Reply::ToolCall], false ; "tool_call_twice_fails")]
     #[tokio::test]
@@ -3591,6 +3761,7 @@ mod tests {
     /// The session provider holds one response, so a retry would panic, and
     /// a wait would hang. A smaller replayed budget would miss the cache.
     #[test_case(|| Ok(text_response(StopReason::MaxTokens)) ; "truncated")]
+    #[test_case(|| Ok(text_response(StopReason::Refusal)) ; "refused_midway")]
     #[test_case(empty_reply ; "empty")]
     #[test_case(tool_call_reply ; "called_tools")]
     #[test_case(|| Err(AgentError::api(RATE_LIMITED_STATUS, SUMMARY_FAILURE)) ; "rate_limited")]
@@ -3825,7 +3996,7 @@ mod tests {
             ..Default::default()
         };
         let mut history = History::new(vec![orphan, chat_image]);
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
 
         let requests = provider.requests.lock().unwrap();
         let request = &requests[0];
@@ -3927,6 +4098,11 @@ mod tests {
                     text: "hello".into(),
                 },
                 ContentBlock::RedactedThinking {
+                    data: "opaque".into(),
+                },
+                ContentBlock::EncryptedReasoning {
+                    reasoning_id: None,
+                    model: None,
                     data: "opaque".into(),
                 },
             ],
@@ -4068,7 +4244,7 @@ mod tests {
             },
             Message::user("prompt".into()),
         ]);
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
 
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -4141,7 +4317,14 @@ mod tests {
         let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
         let mut history = History::new(vec![Message::user("work".into())]);
         let session = SessionRef::generate();
-        summarize_history(&provider, &mut history, 0, Some(&session)).await;
+        summarize_history(
+            &provider,
+            &mut history,
+            0,
+            Some(&session),
+            &AgentConfig::default(),
+        )
+        .await;
 
         let sessions = provider.sessions.lock().unwrap();
         assert_eq!(sessions[0].as_deref(), Some(session.as_str()));
@@ -4158,7 +4341,7 @@ mod tests {
             Message::user("first".into()),
             Message::user(CARRIED.into()),
         ]);
-        summarize_history(&provider, &mut history, 1, None).await;
+        summarize_history(&provider, &mut history, 1, None, &AgentConfig::default()).await;
 
         let carried = |messages: &[Message]| {
             messages
@@ -4171,6 +4354,357 @@ mod tests {
             "{CARRY_UNSENT_MSG}"
         );
         assert!(carried(history.as_slice()), "{CARRY_KEPT_MSG}");
+    }
+
+    const TAIL_TEXT: &str = "the tail question";
+    const NEXT_SUMMARY: &str = "We fixed the flaky test and then its neighbour";
+    const TAIL_UNSENT_MSG: &str = "the kept tail is not the summariser's to read";
+    const TAIL_KEPT_MSG: &str = "the kept tail must outlive the summary verbatim";
+
+    /// Exact token sizes: 10, 1, 1, 4. A budget of 5 stops the walk on the
+    /// tool result at index 2, a budget of 6 on the call at index 1.
+    fn sized_tail_history() -> Vec<Message> {
+        vec![
+            Message::user("o".repeat(40)),
+            tool_use("x"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("x")],
+                ..Default::default()
+            },
+            Message::user(TAIL_TEXT.into()),
+        ]
+    }
+
+    fn contains_text(messages: &[Message], text: &str) -> bool {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Text { text: at } if at == text))
+    }
+
+    #[test]
+    fn recent_cut_disabled_when_zero() {
+        let transcript = sized_tail_history();
+        assert_eq!(recent_cut(&transcript, 0), transcript.len());
+    }
+
+    #[test]
+    fn recent_cut_skips_the_tail_when_the_budget_covers_everything() {
+        let transcript = sized_tail_history();
+        assert_eq!(recent_cut(&transcript, 1_000), transcript.len());
+    }
+
+    #[test]
+    fn recent_cut_snaps_forward_past_a_tool_result() {
+        // The walk stops on the tool result at index 2, but a result never
+        // opens a segment: the seam is the tail question at index 3.
+        let transcript = sized_tail_history();
+        assert_eq!(recent_cut(&transcript, 5), 3);
+    }
+
+    #[test]
+    fn recent_cut_takes_an_assistant_seam() {
+        let transcript = vec![
+            Message::user("o".repeat(40)),
+            tool_use("x"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("x")],
+                ..Default::default()
+            },
+            tool_use("y"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("y")],
+                ..Default::default()
+            },
+        ];
+        // A run of tool calls has no user prompt to cut at, so the seam is
+        // the call that opens the tail, at index 3.
+        assert_eq!(recent_cut(&transcript, 3), 3);
+    }
+
+    #[test]
+    fn recent_cut_drops_the_tail_when_no_seam_follows() {
+        let transcript = vec![
+            Message::user("o".repeat(40)),
+            tool_use("x"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("x")],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![tool_result("y")],
+                ..Default::default()
+            },
+        ];
+        // The walk stops on the last result at index 3 and nothing after it
+        // opens a segment, so no tail is kept.
+        assert_eq!(recent_cut(&transcript, 1), transcript.len());
+    }
+
+    #[test]
+    fn recent_cut_passes_over_a_synthetic_nudge() {
+        let transcript = vec![
+            Message::user("o".repeat(40)),
+            tool_use("x"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("x")],
+                ..Default::default()
+            },
+            Message::synthetic("save your notes first".into()),
+            Message::user(TAIL_TEXT.into()),
+        ];
+        // The walk stops on the nudge at index 3, which is bookkeeping, so
+        // the seam is the real message after it.
+        assert_eq!(recent_cut(&transcript, 6), 4);
+    }
+
+    /// Sizes 10, 100, 1. The budget of 50 stops on the 100-token message, and
+    /// it is far larger than the room left, so the tail is the message after
+    /// it alone.
+    #[test]
+    fn recent_cut_drops_a_message_that_overshoots_the_budget() {
+        let transcript = vec![
+            Message::user("a".repeat(40)),
+            Message::user("x".repeat(400)),
+            Message::user("newest".into()),
+        ];
+        assert_eq!(recent_cut(&transcript, 50), 2);
+
+        // The newest message alone over the budget leaves no tail at all.
+        let transcript = vec![
+            Message::user("a".repeat(40)),
+            Message::user("x".repeat(400)),
+        ];
+        assert_eq!(recent_cut(&transcript, 50), transcript.len());
+    }
+
+    #[test_case(CompactReason::Overflow, 20_000, 100_000, 0 ; "overflow_keeps_no_tail")]
+    #[test_case(CompactReason::Auto, 20_000, 100_000, 20_000 ; "budget_under_the_cap")]
+    #[test_case(CompactReason::Auto, 100_000, 51_200, 12_800 ; "capped_at_a_quarter_of_the_room")]
+    fn tail_budget_is_none_on_overflow_and_capped(
+        reason: CompactReason,
+        keep: u32,
+        usable: u32,
+        expected: u32,
+    ) {
+        let steer = CompactSteer {
+            reason,
+            instructions: None,
+            continue_text: None,
+        };
+        let config = AgentConfig {
+            compaction_keep_recent: keep,
+            ..AgentConfig::default()
+        };
+        assert_eq!(tail_budget(&steer, usable, &config), expected);
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_the_recent_tail_beside_the_summary() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(sized_tail_history());
+        let config = AgentConfig {
+            compaction_keep_recent: 5,
+            ..AgentConfig::default()
+        };
+        summarize_history(&provider, &mut history, 0, None, &config).await;
+
+        assert!(
+            !contains_text(&provider.requests.lock().unwrap()[0], TAIL_TEXT),
+            "{TAIL_UNSENT_MSG}"
+        );
+        let msgs = history.as_slice();
+        assert!(contains_text(msgs, TAIL_TEXT), "{TAIL_KEPT_MSG}");
+        // The head plus the tail question, the tool round summarized away.
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[0].role, Role::User));
+        assert!(matches!(msgs[1].role, Role::Assistant));
+    }
+
+    /// Two compactions over the same first kept message write the same
+    /// question with the same stamp, so only the summary tells them apart.
+    #[test_case(5, 0 ; "kept_tail")]
+    #[test_case(0, 1 ; "unanswered_prompt")]
+    #[tokio::test]
+    async fn a_summary_replaced_over_the_same_tail_is_archived(keep: u32, carry_len: usize) {
+        let summary = |text: &str| {
+            Ok(StreamResponse {
+                message: thinking_reply(text),
+                ..text_response(StopReason::EndTurn)
+            })
+        };
+        let provider = MockProvider::new(vec![summary(SUMMARY), summary(NEXT_SUMMARY)]);
+        let stamped = (1..)
+            .zip(sized_tail_history())
+            .map(|(at, message)| Message {
+                created_at: Some(at),
+                ..message
+            });
+        let mut history = History::new(stamped.collect());
+        let config = AgentConfig {
+            compaction_keep_recent: keep,
+            ..AgentConfig::default()
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut session = Arc::new(StoredSession::new("model", "/p"));
+        let claim = SessionClaim::acquire_in(session.id, tmp.path()).unwrap();
+        let mut save = |history: &History| {
+            let meta = session.meta.clone();
+            StoredSession::checkpoint(
+                &mut session,
+                Some(history.snapshot()),
+                meta,
+                TokenUsage::default(),
+                |_| Vec::new(),
+                Vec::new,
+            );
+            claim.persist(&session).unwrap();
+        };
+
+        save(&history);
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        let summarized_once = history.as_slice().to_vec();
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        save(&history);
+
+        assert_eq!(history.as_slice()[0], summarized_once[0]);
+        assert!(contains_text(history.as_slice(), NEXT_SUMMARY));
+        let windows = StoredSession::archive_windows_in(claim.id(), tmp.path());
+        let [_, last] = windows[..] else {
+            panic!("{windows:?}");
+        };
+        assert_eq!(last.sealed_by, SealedBy::Compaction);
+        let archived = StoredSession::archive_in(claim.id(), last.seq, tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.messages(), summarized_once);
+    }
+
+    /// The summary, or an older message in the kept tail, must not pass for
+    /// the prompt's answer.
+    #[test_case(7, true ; "kept_tail_reaches_back_past_the_prompt")]
+    #[test_case(0, false ; "prompt_is_summarized_away")]
+    #[tokio::test]
+    async fn compaction_moves_the_prompt_start(keep_recent: u32, kept: bool) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(sized_tail_history());
+        history.start_prompt();
+        history.push(Message::user(KEPT_TEXT.into()));
+        let prompted = history.since_prompt().to_vec();
+        let config = AgentConfig {
+            compaction_keep_recent: keep_recent,
+            ..AgentConfig::default()
+        };
+        summarize_history(&provider, &mut history, 0, None, &config).await;
+
+        assert_eq!(contains_text(history.as_slice(), TAIL_TEXT), kept);
+        let expected = if kept { prompted } else { Vec::new() };
+        assert_eq!(history.since_prompt(), expected);
+    }
+
+    #[tokio::test]
+    async fn compaction_bridges_an_assistant_led_tail() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            tool_use("x"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("x")],
+                ..Default::default()
+            },
+            tool_use("y"),
+            Message {
+                role: Role::User,
+                content: vec![tool_result("y")],
+                ..Default::default()
+            },
+        ]);
+        let config = AgentConfig {
+            compaction_keep_recent: 3,
+            ..AgentConfig::default()
+        };
+        summarize_history(&provider, &mut history, 0, None, &config).await;
+
+        let msgs = history.as_slice();
+        // The head, the bridge, then the tool round the tail opens with.
+        assert_eq!(msgs.len(), 5);
+        assert!(matches!(msgs[2].role, Role::User));
+        assert!(contains_text(msgs, TAIL_BRIDGE));
+        assert!(matches!(msgs[3].role, Role::Assistant));
+        assert_tool_results_have_calls(msgs);
+    }
+
+    #[tokio::test]
+    async fn overflow_compaction_keeps_no_tail() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(sized_tail_history());
+        let config = AgentConfig {
+            compaction_keep_recent: 5,
+            ..AgentConfig::default()
+        };
+        let registry = ToolRegistry::new();
+        let model = default_model();
+        let cancel = CancelToken::none();
+        let steer = CompactSteer {
+            reason: CompactReason::Overflow,
+            instructions: None,
+            continue_text: None,
+        };
+        compact_head(
+            &provider,
+            &model,
+            &provider,
+            &mut history,
+            &test_hooks(&registry, None, &model, &cancel),
+            &config,
+            steer,
+            0,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        // The escape hatch reads everything and lands the summary alone.
+        assert!(contains_text(
+            &provider.requests.lock().unwrap()[0],
+            TAIL_TEXT
+        ));
+        assert_eq!(history.as_slice().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kept_tail_never_eats_unanswered_input() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(sized_tail_history());
+        let config = AgentConfig {
+            compaction_keep_recent: 5,
+            ..AgentConfig::default()
+        };
+        // The tool round and the tail question are unanswered input, so the
+        // carry, not the tail budget, is where the cut stops.
+        summarize_history(&provider, &mut history, 3, None, &config).await;
+
+        let request = &provider.requests.lock().unwrap()[0];
+        assert_eq!(request.len(), 2, "only the oldest message was summarized");
+        let msgs = history.as_slice();
+        assert!(contains_text(msgs, TAIL_TEXT), "{TAIL_KEPT_MSG}");
+        // The carried tool round opens with an assistant message, so the head
+        // gets its bridge.
+        assert_eq!(
+            msgs.len(),
+            6,
+            "the head, the bridge and the three carried messages"
+        );
+        assert_tool_results_have_calls(msgs);
     }
 
     #[tokio::test]
@@ -4186,7 +4720,7 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
 
         let requests = provider.requests.lock().unwrap();
         assert!(requests[0][0].is_observation());

@@ -16,8 +16,8 @@ use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::jobs::{
-    CallbackUpdate, CallbackUpdates, JobCommand, JobEvent, JobOwner, JobSnapshot, JobSpec,
-    MAX_TAIL_LINES, Redirect, deliver_job_event,
+    CallbackUpdate, CallbackUpdates, JOB_NOT_FOUND_ERR, JobCommand, JobEvent, JobOwner,
+    JobSnapshot, JobSpec, MAX_TAIL_LINES, Redirect, STDIN_STREAM, deliver_job_event,
 };
 use crate::plugin_permissions::{Ceiling, Permission, PluginPermissions, require};
 use crate::runtime::{active_task_id, job_task_id, strip_traceback, with_jobs};
@@ -28,32 +28,27 @@ const NO_TASK_SCOPE_ERR: &str =
     "jobstart: no active task; use scope = \"plugin\" or { session = ... }";
 const TABLE_SCOPE_ERR: &str = "jobstart: table scope must be { session = <id> }";
 const SCOPE_TYPE_ERR: &str = "jobstart: scope must be \"task\", \"plugin\", or { session = <id> }";
-const JOB_NOT_FOUND_ERR: &str = "job: not found";
 const JOB_UNWAITABLE_ERR: &str = "jobwait: unknown job id or already waited";
 const JOB_WAIT_TIMEOUT_ERR: &str = "jobwait: timed out";
 const BLANK_NAME_ERR: &str = "jobstart: name must be non-blank";
 const EMPTY_ARGV_ERR: &str = "jobstart: argv table must not be empty";
 const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv table";
+const STDIN_MODE_ERR: &str = "jobstart: stdin must be \"pipe\" or \"null\"";
+const STDIN_PIPE: &str = "pipe";
+const STDIN_NULL: &str = "null";
+const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
+const CHANSEND_DATA_ERR: &str = "chansend: data must be a string or a list";
 
-/// Run a command in the background. A string runs through `bash -c` on Unix
-/// and through [`agent.shell`](/docs/configuration/#agent) on Windows. A table
-/// is spawned as argv with no shell, so nothing in it is read as a redirect, a
-/// pipe, or `$(...)`.
-/// You get back a job id that you can pass to `jobstop` or `jobwait` to
-/// control the process.
+/// Run a command in the background and get its job id. Pass the id to
+/// `jobwait` to collect the output, or to `jobstop` to kill the job.
 ///
-/// Output nobody has read yet waits in a queue of up to 16 MiB per job.
-/// Past that the child blocks on write until `on_stdout` / `on_stderr` or
-/// `jobwait` drain it, so a job started where nothing delivers its events,
-/// like a tool handler before it returns, pauses there.
+/// A table runs the program directly, so its arguments need no quoting. A
+/// string runs through a shell: `bash -c` on Unix,
+/// [`agent.shell`](/docs/configuration/#agent) on Windows.
 ///
-/// `stdout` and `stderr` route a stream to a file instead of into maki. A
-/// path is opened for append and handed to the child, so nothing is buffered
-/// here: no callback, no tail, no events for that stream, and it counts as
-/// truncated everywhere a tail is reported. That makes the two mutually
-/// exclusive with `on_stdout` / `on_stderr` for the same stream, and a path
-/// additionally needs the `fs_write` permission. To both persist and react,
-/// run one job writing the file and a second one tailing it.
+/// Inside a tool handler, the callbacks of a `"task"` job run only while
+/// `jobwait` waits, or after the handler returns nil. Until then the output
+/// queues, and past 16 MiB the command blocks.
 ///
 /// @param cmd string|table Shell command, or an argv table like
 ///   `{ "tail", "-F", path }`.
@@ -61,30 +56,30 @@ const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv tabl
 ///   `cwd` (string?) working directory (tilde is expanded).
 ///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
 ///   `on_stdout` (function?) called with `(job_id, line, "stdout", bytes)`
-///     for each stdout line, the stream name third as in Neovim (which
-///     passes a list of lines where maki passes one). `bytes` is the line's
-///     length before `max_line_bytes` cut it, so it equals `#line` unless
-///     the line was cut. Bytes that are not UTF-8 arrive as U+FFFD.
+///     for each stdout line. Neovim passes a list of lines instead. `bytes`
+///     is the length of the line before `max_line_bytes` cut it. Bytes that
+///     are not UTF-8 arrive as U+FFFD.
 ///   `on_stderr` (function?) called with `(job_id, line, "stderr", bytes)`
 ///     for each stderr line.
 ///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
-///   `stdout` (string|false?) append stdout to this path, or `false` to
-///     discard it.
-///   `stderr` (string|false?) same for stderr; both may name one path.
+///   `stdout` (string|false?) append stdout to the file at this path, or
+///     `false` to discard it. A path needs the `fs_write` permission. Not
+///     allowed together with `on_stdout`, and `jobinfo` and `jobwait` do not
+///     see this output. To save and react, `tail` the file from a second job.
+///   `stderr` (string|false?) same for stderr. Both may name one path.
+///   `stdin` (string?) `"pipe"` to write to the job with `chansend`. The
+///     default is `"null"`, no input. Neovim defaults to `"pipe"`, which
+///     hangs a command that waits for input nobody sends.
 ///   `scope` (string|table?) job lifetime. `"task"` (default) ends the job
 ///     with the current call. `"plugin"` keeps it alive until the plugin
 ///     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
 ///     session ends, and survives plugin reload.
 ///   `shared` (boolean?) session jobs only: let other plugins list and stop
-///     this job. Defaults to false, which keeps the job private to the
-///     plugin that started it. `JobStart` fires for every session job, shared
-///     or not; its `data.shared` tells listeners which ones are visible to
-///     other plugins.
+///     this job. Default: `false`.
 ///   `tail` (integer?) trailing lines per stream kept for `jobinfo` and
 ///     `jobwait` (default 20, 0 disables, max 1024).
 ///   `max_line_bytes` (integer?) longest line delivered, in bytes. A longer
-///     line is cut at a UTF-8 boundary and ends in `...`, and its rest is
-///     skipped without being read into memory. Default, `0`, and max: 64 MiB.
+///     line is cut and ends in `...`. Default and max: 64 MiB.
 ///   `name` (string?) handle for `jobfind`, unique among the live jobs this
 ///     plugin can see. Starting a second job under a live name is an error.
 /// @return (integer?, string?) Job id, or nil plus an error message when the
@@ -125,6 +120,13 @@ fn jobstart(
         spec.on_stderr = callback_key(lua, opts, "on_stderr")?;
         spec.on_exit = callback_key(lua, opts, "on_exit")?;
         spec.shared = opts.opt_bool("shared").unwrap_or(false);
+        spec.pipe_stdin = match opts.opt::<Value>("stdin").ok().flatten() {
+            None => false,
+            Some(Value::String(mode)) if mode == STDIN_PIPE || mode == STDIN_NULL => {
+                mode == STDIN_PIPE
+            }
+            Some(_) => return Err(mlua::Error::runtime(STDIN_MODE_ERR)),
+        };
         spec.ceiling = Ceiling::current_for(lua, &plugin);
         spec.stdout = parse_redirect(lua, opts, "stdout", spec.on_stdout.is_some(), &grants)?;
         spec.stderr = parse_redirect(lua, opts, "stderr", spec.on_stderr.is_some(), &grants)?;
@@ -341,6 +343,102 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
     }
 }
 
+/// Write {data} to the stdin of a job started with `stdin = "pipe"`. Call
+/// `chanclose` after the last write, or a command that reads until end of
+/// input never exits.
+///
+/// A string is written as is, so add the newline yourself. A list is joined
+/// with newlines, with none after the last item. As in Neovim, a newline
+/// inside an item becomes NUL.
+///
+/// The call never waits. Data queues until the job reads it. When about
+/// 16 MiB is waiting, `chansend` queues nothing and returns nil and an error,
+/// so send the same data again later. Neovim returns 0 on errors.
+///
+/// To write from a `maki.async.on_cancel` hook, give the job a `"plugin"` or
+/// session scope. A `"task"` job is killed together with its task.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param data string|integer|table Text to write, a number, or a list of
+///   strings and numbers.
+/// @return (integer?, string?) Bytes queued, or nil and an error.
+/// @example
+/// local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+/// maki.fn.chansend(id, "hello\n")
+/// maki.fn.chanclose(id, "stdin")
+/// maki.fn.jobwait(id)
+#[lua_fn(guard = Run)]
+fn chansend(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    job_id: u32,
+    data: Value,
+) -> LuaResult<Pair<usize>> {
+    let bytes = match data {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Integer(number) => number.to_string().into_bytes(),
+        Value::Number(number) => number.to_string().into_bytes(),
+        Value::Table(lines) => chansend_bytes(&lines)?,
+        _ => return Err(mlua::Error::runtime(CHANSEND_DATA_ERR)),
+    };
+    let task_id = active_task_id(lua);
+    Ok(pair(with_jobs(lua, |store| {
+        store
+            .stdin_writer(job_id, task_id, &plugin)
+            .and_then(|stdin| stdin.send(bytes))
+    })))
+}
+
+fn chansend_bytes(lines: &Table) -> LuaResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for (i, pair) in lines.pairs::<mlua::Integer, Value>().enumerate() {
+        let (key, line) = pair.map_err(|_| mlua::Error::runtime(CHANSEND_DATA_ERR))?;
+        if key != (i as mlua::Integer + 1) {
+            return Err(mlua::Error::runtime(CHANSEND_DATA_ERR));
+        }
+        if i > 0 {
+            bytes.push(b'\n');
+        }
+        match line {
+            Value::String(text) => bytes.extend(
+                text.as_bytes()
+                    .iter()
+                    .map(|&byte| if byte == b'\n' { b'\0' } else { byte }),
+            ),
+            Value::Integer(number) => bytes.extend(number.to_string().as_bytes()),
+            Value::Number(number) => bytes.extend(number.to_string().as_bytes()),
+            _ => return Err(mlua::Error::runtime(CHANSEND_DATA_ERR)),
+        }
+    }
+    Ok(bytes)
+}
+
+/// Close a job's stdin. The job reads end of input once it has read
+/// everything `chansend` queued, and a later `chansend` returns an error.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param stream string? Only `"stdin"`, which is also the default. Any other
+///   stream throws. In Neovim, leaving it out closes every stream of the job.
+/// @return (integer?, string?) `1`, or nil and an error.
+/// @example
+/// maki.fn.chanclose(id, "stdin")
+#[lua_fn(guard = Run)]
+fn chanclose(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    job_id: u32,
+    stream: Value,
+) -> LuaResult<Pair<i32>> {
+    match stream {
+        Value::Nil => {}
+        Value::String(stream) if stream == STDIN_STREAM => {}
+        _ => return Err(mlua::Error::runtime(CHANCLOSE_STREAM_ERR)),
+    }
+    let task_id = active_task_id(lua);
+    try_pair!(with_jobs(lua, |store| store.close_stdin(job_id, task_id, &plugin)));
+    Ok((Some(1), None))
+}
+
 /// List jobs this plugin can see, including exited session-owned jobs (so an
 /// id started before a reload stays findable). Rows identify the job; call
 /// `jobinfo` for tails. Pass a session id to list only that session's jobs:
@@ -438,20 +536,20 @@ fn jobforget(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
     Ok(())
 }
 
-/// Wait for a job to finish and collect its output. Returns a result
-/// table with `stdout`, `stderr`, `exit_code`, and `truncated`. The output
-/// starts from the job's captured tail, which holds what was delivered before
-/// the wait, and a live job adds every line from then on. `truncated` says
-/// whether that tail had already lost a line by then (`tail` too small or 0,
-/// or the stream redirected away). It doesn't count lines cut by
-/// `max_line_bytes`: those still arrive, ending in `...`.
+/// Wait for a job to exit and collect its output. The job's callbacks keep
+/// firing during the wait, so you can stream output into a buffer.
 ///
-/// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
-/// callbacks fire as events arrive (like Neovim), so you can stream
-/// output into a buffer while parked here. An already-exited
-/// session-owned job answers from its snapshot and fires no callbacks.
-/// Task and plugin jobs leave the store on exit, so waiting after that
-/// answers nil plus an error.
+/// On timeout the job keeps running. Wait again, or end it with `jobstop`. If
+/// the job reads stdin from a pipe, call `chanclose` before you wait.
+///
+/// Call it right after `jobstart` to get the whole output. Later, the lines
+/// from before the wait come from the job's `tail`, 20 per stream by default.
+/// `truncated` is true when some of those were already lost, or when a stream
+/// went to a file or was discarded.
+///
+/// A `"task"` or `"plugin"` job is forgotten once its exit is delivered, and
+/// waiting on it then returns an error. An exited session job still answers,
+/// with the tail only.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
@@ -654,6 +752,7 @@ lua_table! {
         jobstart(perms, plugin, grants), jobstop(perms, plugin), jobforget(perms, plugin),
         jobwait(perms, plugin), jobinfo(perms, plugin), joblist(perms, plugin),
         jobattach(perms, plugin), jobfind(perms, plugin),
+        chansend(perms, plugin), chanclose(perms, plugin),
         executable(perms),
         winsaveview(tx), winrestview(tx), mode,
     ]
@@ -689,6 +788,35 @@ mod tests {
         let (val, err): (Value, Option<String>) = lua.load(code).eval_async().await.unwrap();
         assert!(val.is_nil());
         assert_eq!(err.as_deref(), Some(NO_UI_ERR));
+    }
+
+    #[test]
+    fn chansend_accepts_an_empty_list() {
+        let lua = Lua::new();
+        let empty = lua.create_table().unwrap();
+        assert!(chansend_bytes(&empty).unwrap().is_empty());
+    }
+
+    #[test_case::test_case("return { [2] = 'b' }" ; "missing_first_item")]
+    #[test_case::test_case("return { [0] = 'a' }" ; "zero_index")]
+    #[test_case::test_case("return { [1] = 'a', [3] = 'c' }" ; "hole_in_the_middle")]
+    #[test_case::test_case("return { key = 'x' }" ; "a_map")]
+    #[test_case::test_case("return { [1] = 'a', key = 'b' }" ; "mixed")]
+    fn chansend_rejects_tables_that_are_not_a_list(source: &str) {
+        let lua = Lua::new();
+        let lines = lua.load(source).eval::<Table>().unwrap();
+        let err = chansend_bytes(&lines).unwrap_err();
+        assert!(err.to_string().contains(CHANSEND_DATA_ERR), "{err:?}");
+    }
+
+    #[test]
+    fn chansend_sends_a_list_as_bytes() {
+        let lua = Lua::new();
+        let lines = lua
+            .load("return { 'first', 42, 'a\\nb' }")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(chansend_bytes(&lines).unwrap(), b"first\n42\na\0b");
     }
 
     #[tokio::test]

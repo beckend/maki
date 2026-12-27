@@ -322,6 +322,7 @@ impl Copilot {
             event_tx,
             &auth.turn,
             self.stream_timeout,
+            false,
         )
         .await
     }
@@ -1029,6 +1030,7 @@ mod tests {
             &tx,
             &resolved,
             Duration::from_secs(1),
+            false,
         )
         .await;
 

@@ -16,7 +16,7 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::split_layout::SplitReq;
 use crate::components::{
     Caret, Overlay, hint_footer, painted_caret, painted_width,
-    scrollbar::render_vertical_scrollbar,
+    scrollbar::{ScrollOwner, render_vertical_scrollbar},
     tool_display::{SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style},
 };
 use crate::repaint::{Cadence, Dirty};
@@ -120,6 +120,10 @@ impl FloatWindow {
             self.scroll_offset =
                 (self.scroll_offset + delta.unsigned_abs() as usize).min(max_offset);
         }
+    }
+
+    fn scroll_to(&mut self, offset: usize) {
+        self.scroll_offset = offset.min(self.layout().max_offset(self.viewport_h));
     }
 
     fn set_cursor(&mut self, row: usize) {
@@ -330,6 +334,10 @@ impl FloatManager {
     /// a window raised over another and left where it was opened would be drawn
     /// in front while the one underneath went on taking the key. The sort is
     /// stable, so windows sharing a `zindex` keep open order.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the event loop polls every source again before it sleeps"
+    )]
     pub fn drain_commands(&mut self) -> Dirty {
         let mut closed_ids = Vec::new();
         let mut dirty = Dirty::NO;
@@ -452,15 +460,22 @@ impl FloatManager {
     /// goes when the window does, through the one removal path, and a list can
     /// never outlive what the user can see.
     pub fn take_claimed(&self, id: u32, key: Key) -> bool {
-        let Some(win) = self
-            .windows
-            .iter()
-            .find(|w| w.id == id && w.config.keys.contains(&key))
-        else {
+        let Some(win) = self.claimant(id, key) else {
             return false;
         };
         send_key(win, key);
         true
+    }
+
+    /// Whether [`Self::take_claimed`] would take {key}, without sending it.
+    pub fn claims(&self, id: u32, key: Key) -> bool {
+        self.claimant(id, key).is_some()
+    }
+
+    fn claimant(&self, id: u32, key: Key) -> Option<&FloatWindow> {
+        self.windows
+            .iter()
+            .find(|w| w.id == id && w.config.keys.contains(&key))
     }
 
     pub fn handle_paste(&self, text: &str) -> bool {
@@ -712,6 +727,7 @@ impl FloatManager {
             render_vertical_scrollbar(
                 frame,
                 scroll_area,
+                ScrollOwner::Float(win.id),
                 scrollable as u32,
                 win.scroll_offset as u32,
             );
@@ -726,7 +742,16 @@ impl FloatManager {
     }
 
     pub fn contains(&self, pos: ratatui::layout::Position) -> bool {
-        self.focused_rect.is_some_and(|r| r.contains(pos))
+        // `focused_rect` outlives `win:hide()`, and the chat now fills those cells.
+        self.focused_on_screen() && self.focused_rect.is_some_and(|r| r.contains(pos))
+    }
+
+    /// Scrolls the window {id} painted, focused or not: its scrollbar is a
+    /// mouse target whichever window holds the keyboard.
+    pub fn scroll_to(&mut self, id: u32, offset: u32) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.scroll_to(usize::try_from(offset).unwrap_or(usize::MAX));
+        }
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1002,9 +1027,10 @@ impl Overlay for FloatManager {
     }
 
     // Unlike the inherent `is_open`, which counts any window, this asks for focus:
-    // an unfocused popup never holds the keys.
+    // an unfocused popup never holds the keys. A hidden window keeps the focus but
+    // covers nothing, so the chat input stays editable while it is hidden.
     fn is_open(&self) -> bool {
-        self.focused_id.is_some()
+        self.focused_on_screen()
     }
 
     fn is_modal(&self) -> bool {
@@ -2624,6 +2650,38 @@ mod tests {
         assert_eq!(reqs, vec![SplitReq { split: dir, extent }]);
     }
 
+    const EXPECT_SCROLLED: &str = "the scrollbar must reach the window that painted it";
+    const SCROLLED_BY: u32 = 5;
+
+    #[test]
+    fn a_scrollbar_drag_scrolls_the_window_that_painted_it() {
+        let mut mgr = FloatManager::new();
+        let lines: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
+        mgr.open(
+            make_buf(&refs),
+            split_config(Split::Below, Dimension::Abs(10)),
+            false,
+            event_tx,
+            cmd_rx,
+        );
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+
+        let id = mgr.windows[0].id;
+        mgr.scroll_to(id, SCROLLED_BY);
+
+        let idx = mgr
+            .split_window_idx(Split::Below)
+            .expect(EXPECT_SPLIT_DRAWN);
+        assert_eq!(
+            mgr.windows[idx].scroll_offset, SCROLLED_BY as usize,
+            "{EXPECT_SCROLLED}"
+        );
+    }
+
     #[test]
     fn view_skips_split_window() {
         let mut mgr = FloatManager::new();
@@ -2746,6 +2804,43 @@ mod tests {
         assert_eq!(mgr.focused_id, None, "{EXPECT_NO_PROMOTION}");
         assert!(!mgr.handle_focused_key(press("a")));
         assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+    }
+
+    const EXPECT_HIDDEN_NO_MOUSE: &str =
+        "a hidden window must leave its old cells to the chat's mouse wheel";
+
+    #[test]
+    fn a_hidden_focused_split_gives_up_the_mouse() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        let inside = ratatui::layout::Position::new(rect.x + 1, rect.y + 1);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(mgr.contains(inside));
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!mgr.contains(inside), "{EXPECT_HIDDEN_NO_MOUSE}");
+    }
+
+    const EXPECT_HIDDEN_NOT_OVERLAY: &str =
+        "a hidden focused window must not count as an open overlay over the chat input";
+
+    #[test]
+    fn a_hidden_focused_split_is_not_an_open_overlay() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(Overlay::is_open(&mgr), "{EXPECT_OPEN}");
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!Overlay::is_open(&mgr), "{EXPECT_HIDDEN_NOT_OVERLAY}");
     }
 
     const EXPECT_ZERO_RECT_NOOP: &str =

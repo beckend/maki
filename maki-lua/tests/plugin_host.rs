@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;
@@ -20,8 +22,8 @@ use maki_agent::template::Vars;
 use maki_agent::tools::test_support::{stub_ctx, stub_seed};
 use maki_agent::tools::{
     CallOrigin, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool,
-    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach,
-    ToolRegistry, ToolSource, timeout_annotation,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive,
+    ToolOutputMode, ToolReach, ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, EventSender, ModelSlot,
@@ -365,6 +367,10 @@ const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
 const JOB_UNKNOWN_ID: u32 = 999_999;
 const JOBWAIT_UNKNOWN_ERR: &str = "jobwait: unknown job id or already waited";
+const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
+const JOB_NOT_FOUND_ERR: &str = "job: not found";
+const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
+const STDIN_MODE_ERR: &str = "jobstart: stdin must be \"pipe\" or \"null\"";
 const NIL_WITHOUT_JOBS_ERR: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
 const FINISH_CALLED_TWICE_ERR: &str = "ctx:finish() already called";
@@ -2222,6 +2228,243 @@ fn jobwait_fires_callbacks_while_waiting() {
     assert_eq!(out, "a,b exit=7 stdout=a,b");
 }
 
+#[test_case::test_case(r#"{ "hello", "world" }"#, "11", "hello\nworld" ; "a_list_of_lines")]
+#[test_case::test_case("42", "2", "42" ; "a_number")]
+fn chansend_and_chanclose_feed_a_job(payload: &str, written: &str, stdout: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_stdin",
+            description = "writes to a job",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local written, write_err = maki.fn.chansend(id, {payload})
+                local closed, close_err = maki.fn.chanclose(id, "stdin")
+                local result = maki.fn.jobwait(id)
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err) .. "|" .. result.stdout
+            end
+        }})"#,
+    );
+    host.load_source("job_stdin", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin", serde_json::json!({})).unwrap();
+    assert_eq!(out, format!("{written}|nil|1|nil|{stdout}"));
+}
+
+#[test]
+fn chansend_without_a_pipe_returns_err() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_stdin_null",
+            description = "writes to a job without a pipe",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "null" }})
+                local written, write_err = maki.fn.chansend(id, "x")
+                local closed, close_err = maki.fn.chanclose(id, "stdin")
+                maki.fn.jobstop(id)
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err)
+            end
+        }})"#,
+    );
+    host.load_source("job_stdin_null", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin_null", serde_json::json!({})).unwrap();
+    let expected = format!("nil|{NO_STDIN_ERR}|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn chansend_and_chanclose_reject_an_unknown_job() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "stdin_unknown",
+            description = "writes to a job id that never existed",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local written, write_err = maki.fn.chansend({JOB_UNKNOWN_ID}, "x")
+                local closed, close_err = maki.fn.chanclose({JOB_UNKNOWN_ID})
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err)
+            end
+        }})"#,
+    );
+    host.load_source("stdin_unknown", &src).unwrap();
+    let out = exec_tool(&reg, "stdin_unknown", serde_json::json!({})).unwrap();
+    let expected = format!("nil|{JOB_NOT_FOUND_ERR}|nil|{JOB_NOT_FOUND_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""inherit""# ; "unknown_mode")]
+#[test_case::test_case("42" ; "non_string")]
+fn jobstart_rejects_an_invalid_stdin_value(value: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_stdin_bad",
+            description = "passes an invalid stdin value",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local ok, err = pcall(maki.fn.jobstart, {{ "cat" }}, {{ stdin = {value} }})
+                return tostring(ok) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_stdin_bad", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin_bad", serde_json::json!({})).unwrap();
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(STDIN_MODE_ERR), "got: {out}");
+}
+
+/// The point of a stdin pipe: a job outlives the call that started it, and a
+/// later call of the same plugin feeds it and sees the reply.
+#[cfg(unix)]
+#[test]
+fn chansend_feeds_a_plugin_job_from_a_later_call() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"local job
+local seen = {{}}
+maki.api.register_tool({{
+    name = "open_pipe",
+    description = "starts a plugin job that echoes its stdin",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        job = maki.fn.jobstart('while IFS= read -r line; do printf "got: %s\n" "$line"; done', {{
+            scope = "plugin",
+            stdin = "pipe",
+            on_stdout = function(_, line) seen[#seen + 1] = line end,
+        }})
+        return job and "opened" or "failed"
+    end,
+}})
+maki.api.register_tool({{
+    name = "feed_pipe",
+    description = "writes to the job the first call left running",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        local written, err = maki.fn.chansend(job, "hello\n")
+        maki.fn.chanclose(job)
+        maki.fn.jobwait(job)
+        return tostring(written) .. "|" .. tostring(err) .. "|" .. table.concat(seen, ",")
+    end,
+}})"#,
+    );
+    host.load_source("pipe_job", &src).unwrap();
+    assert_eq!(
+        exec_tool(&reg, "open_pipe", serde_json::json!({})).unwrap(),
+        "opened"
+    );
+    assert_eq!(
+        exec_tool(&reg, "feed_pipe", serde_json::json!({})).unwrap(),
+        "6|nil|got: hello"
+    );
+}
+
+/// A hook runs outside any coroutine, so this fails if `chansend` ever yields.
+#[test]
+fn chansend_works_in_an_on_cancel_hook() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_cancel_hook",
+            description = "writes to a plugin job from a cancel hook",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ scope = "plugin", stdin = "pipe" }})
+                local task, on_sent
+                maki.async.await(1, function(armed)
+                    task = maki.async.spawn(function()
+                        maki.async.on_cancel(function()
+                            on_sent(pcall(maki.fn.chansend, id, "bye\n"))
+                        end)
+                        armed()
+                        maki.async.sleep(3600000)
+                    end)
+                end)
+                local ok, written, err = maki.async.await(1, function(done)
+                    on_sent = done
+                    task:cancel()
+                end)
+                maki.fn.chanclose(id)
+                local result = maki.fn.jobwait(id)
+                return tostring(ok) .. "|" .. tostring(written) .. "|" .. tostring(err) .. "|"
+                    .. result.stdout
+            end
+        }})"#,
+    );
+    host.load_source("job_cancel_hook", &src).unwrap();
+    let out = exec_tool(&reg, "job_cancel_hook", serde_json::json!({})).unwrap();
+    assert_eq!(out, "true|4|nil|bye");
+}
+
+#[test]
+fn chanclose_defaults_to_stdin_and_a_second_close_errors() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_close_twice",
+            description = "closes stdin twice",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                maki.fn.chansend(id, "a")
+                local closed = maki.fn.chanclose(id)
+                local again, err = maki.fn.chanclose(id)
+                maki.fn.jobstop(id)
+                return tostring(closed) .. "|" .. tostring(again) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_close_twice", &src).unwrap();
+    let out = exec_tool(&reg, "job_close_twice", serde_json::json!({})).unwrap();
+    let expected = format!("1|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""stdout""# ; "another_stream")]
+#[test_case::test_case("42" ; "not_a_string")]
+fn chanclose_throws_for_any_stream_but_stdin(stream: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_close_wrong_type",
+            description = "closes a stream other than stdin",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local ok, err = pcall(maki.fn.chanclose, id, {stream})
+                maki.fn.jobstop(id)
+                return tostring(ok) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_close_wrong_type", &src).unwrap();
+    let out = exec_tool(&reg, "job_close_wrong_type", serde_json::json!({})).unwrap();
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(CHANCLOSE_STREAM_ERR), "got: {out}");
+}
+
 #[test]
 fn jobwait_unknown_id_returns_err() {
     let reg = fresh_registry();
@@ -3333,7 +3576,6 @@ maki.api.register_tool({{
 fn jobattach_re_arms_session_jobs_a_reload_dropped() {
     const EXIT_CODE: i32 = 3;
     const ATTACHED: &str = "attached";
-    const NOT_FOUND: &str = "job: not found";
     // Status of the doomed job, whether ticks arrived, and the codes seen.
     const BEFORE_ATTACH: &str = "exited|false|";
     let reg = fresh_registry();
@@ -3423,7 +3665,10 @@ maki.api.register_tool({{
 "#
     );
     host.load_source("spy", &spy).unwrap();
-    assert_eq!(exec_tool(&reg, "spy_attach", json!({})).unwrap(), NOT_FOUND);
+    assert_eq!(
+        exec_tool(&reg, "spy_attach", json!({})).unwrap(),
+        JOB_NOT_FOUND_ERR
+    );
 
     end_session(&host, session, SessionEndReason::Shutdown);
 }
@@ -6044,6 +6289,38 @@ fn write_tool_append_reports_appended_bytes_and_file_size() {
     );
 }
 
+/// `read` never shows the trailing newline, so an overwrite whose `content`
+/// omits one must not drop it from a file that ended with it. An append is
+/// the file's tail verbatim, so it adds nothing. Full mode is code making the
+/// call, and code means the bytes it passes.
+#[test_case::test_case("alpha\n", "beta", "beta\n", false, ToolOutputMode::Compact ; "overwrite_keeps_a_trailing_newline")]
+#[test_case::test_case("alpha", "beta", "beta", false, ToolOutputMode::Compact ; "overwrite_adds_no_newline_without_one")]
+#[test_case::test_case("alpha\n", "beta", "alpha\nbeta", true, ToolOutputMode::Compact ; "append_stays_verbatim")]
+#[test_case::test_case("", "beta", "beta", false, ToolOutputMode::Compact ; "a_new_file_stays_verbatim")]
+#[test_case::test_case("alpha\n", "beta", "beta", false, ToolOutputMode::Full ; "a_call_from_code_stays_verbatim")]
+fn write_tool_preserves_a_trailing_newline(
+    existing: &str,
+    content: &str,
+    expected: &str,
+    append: bool,
+    output_mode: ToolOutputMode,
+) {
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    if !existing.is_empty() {
+        std::fs::write(&path, existing).unwrap();
+    }
+
+    let input = json!({"path": path, "content": content, "append": append});
+    let inv = reg.get("write").unwrap().tool.parse(&input).unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.output_mode = output_mode;
+    runtime().block_on(inv.execute(&ctx)).output.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
@@ -6159,6 +6436,11 @@ fn bash_permission_scopes_never_falls_back_to_json(command: &str) {
     &["cd /tmp", "> log"]
     ; "bodiless_redirect_is_its_own_scope"
 )]
+#[test_case::test_case(
+    "git () { rm x; }",
+    &["function git () { rm x; }"]
+    ; "function_is_not_the_command_it_is_named_after"
+)]
 fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
     let (reg, _host) = builtins_host();
 
@@ -6171,6 +6453,171 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
 
     assert!(!scopes.force_prompt, "command: {command}");
     assert_eq!(scopes.scopes, expected, "command: {command}");
+}
+
+/// A deny rule like `rm *` has to find its command in a line that is prompted
+/// for as a whole. A plain command is already its own scope, so it adds none.
+#[test_case::test_case("rm -rf y", false, &[] ; "plain_command")]
+#[test_case::test_case("echo \"a; rm -rf y\"", false, &[] ; "quoted_text")]
+#[test_case::test_case(
+    "for d in a b; do rm -rf \"$d\" 2>&1; done",
+    false,
+    &["rm -rf \"$d\" 2>&1"]
+    ; "for_loop"
+)]
+#[test_case::test_case(
+    "(cd x && rm -rf y)",
+    true,
+    &["cd x", "rm -rf y", "(cd x && rm -rf y)"]
+    ; "subshell"
+)]
+#[test_case::test_case(
+    "echo $(rm -rf y)",
+    true,
+    &["rm -rf y", "echo $(rm -rf y)"]
+    ; "substitution"
+)]
+#[test_case::test_case(
+    "cd x && rm -rf y && echo \"${A:-'z'}\"",
+    true,
+    &["cd x", "rm -rf y", "echo \"${A:-'z'}\""]
+    ; "quotes_read_differently"
+)]
+#[test_case::test_case(
+    "if x; then rm -rf y",
+    true,
+    &["x", "rm -rf y", "if x; then rm -rf y"]
+    ; "broken_tree"
+)]
+#[test_case::test_case(
+    "git status\n\\\nrm -rf y > f\n\\\nrm z",
+    true,
+    &["rm -rf y", "rm z", "git status\n\\\nrm -rf y > f\n\\\nrm z"]
+    ; "lines_glued_by_a_backslash"
+)]
+#[test_case::test_case(
+    "rm -rf y\ngit status 2>&1 >",
+    true,
+    &["rm -rf y", "git status 2>&1 >"]
+    ; "redirect_without_a_target"
+)]
+fn bash_permission_scopes_whole_line_keeps_deny_scopes(
+    command: &str,
+    force_prompt: bool,
+    deny_scopes: &[&str],
+) {
+    let (reg, _host) = builtins_host();
+
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert_eq!(scopes.force_prompt, force_prompt);
+    assert_eq!(scopes.scopes, [command]);
+    assert_eq!(scopes.deny_scopes, deny_scopes);
+}
+
+/// A command the tree hides must still force a prompt, or an allow rule like
+/// `cat *` runs it. Bash runs `touch m` in every one of these, while the tree
+/// has it as plain text, or inside a string, comment or heredoc that bash ends
+/// earlier.
+#[test_case::test_case("cat <<E\n $(touch m)\nE" ; "heredoc_indented_dollar_paren")]
+#[test_case::test_case("cat <<E\n\t$(touch m)\nE" ; "heredoc_tab_dollar_paren")]
+#[test_case::test_case("cat <<E\n `touch m`\nE" ; "heredoc_indented_backtick")]
+#[test_case::test_case("cat <<-E\n $(touch m)\nE" ; "heredoc_dash_indented")]
+#[test_case::test_case("echo ${x:-`touch m`}" ; "expansion_default_backtick")]
+#[test_case::test_case("echo ${x-`touch m`}" ; "expansion_unset_backtick")]
+#[test_case::test_case("echo ${x:=`touch m`}" ; "expansion_assign_backtick")]
+#[test_case::test_case("echo ${x:-<(touch m)}" ; "expansion_process_substitution")]
+#[test_case::test_case("echo ${x:-${y:-`touch m`}}" ; "nested_expansion_backtick")]
+#[test_case::test_case("echo \"${x:-`touch m`}\"" ; "quoted_expansion_backtick")]
+#[test_case::test_case("[[ x =~ `touch m` ]]" ; "test_regex_backtick")]
+#[test_case::test_case("[[ x =~ (`touch m`) ]]" ; "test_regex_group_backtick")]
+#[test_case::test_case("[[ x = @(`touch m`) ]]" ; "test_pattern_extglob_backtick")]
+#[test_case::test_case("cat <<E\n`touch m` $HOME\nE" ; "heredoc_backtick_before_variable")]
+#[test_case::test_case("cat <<E\n $(touch m) $HOME\nE" ; "heredoc_dollar_paren_before_variable")]
+#[test_case::test_case("cat <<E\n\\\\`touch m`\nE" ; "heredoc_backtick_after_escaped_backslash")]
+#[test_case::test_case("cat <<E\n${x:-'$(touch m)'}\nE" ; "heredoc_expansion_single_quoted")]
+#[test_case::test_case("cat <<E>'f'\nE\ntouch m\nE>'f'" ; "heredoc_delimiter_glued_to_redirect")]
+#[test_case::test_case("cat <<'E'x\nE\ncat <<'F'\nEx\ntouch m\nF" ; "heredoc_delimiter_glued_to_word")]
+#[test_case::test_case("cat <<'E'\nE; cat '\nE\ntouch m\n#'" ; "heredoc_line_starts_with_delimiter")]
+#[test_case::test_case("cat <<E\n\\\\x '$(touch m)' $HOME\nE" ; "heredoc_leading_backslash_single_quoted")]
+#[test_case::test_case("cat <<E\n\\\\x #$(touch m) $HOME\nE" ; "heredoc_leading_backslash_hash")]
+#[test_case::test_case("cat <<A | cat <<'B'\n $(touch m)\nB\nA\nB" ; "heredoc_bodies_swapped")]
+#[test_case::test_case("cat <<E | sh\ntouch m\nE" ; "heredoc_piped_to_shell")]
+#[test_case::test_case("cat <<E && touch m\nE" ; "heredoc_chained_command")]
+#[test_case::test_case("echo \"$\\\n(touch m)\"" ; "string_dollar_paren_split_by_line_break")]
+#[test_case::test_case("echo \"$\\\n{x:-\"'\"}\"; touch m #'" ; "string_expansion_split_by_line_break")]
+#[test_case::test_case("echo \"\\\\`touch m`\"" ; "string_backtick_after_escaped_backslash")]
+#[test_case::test_case("echo \\\\`touch m`" ; "word_backtick_after_escaped_backslash")]
+#[test_case::test_case("cat <<E <(touch m)\nhi\nE" ; "process_substitution_after_heredoc_start")]
+#[test_case::test_case("echo hi \\\r\ntouch m" ; "escaped_crlf")]
+#[test_case::test_case("echo \"${x:-'`touch m`'}\"" ; "quoted_expansion_single_quoted_backtick")]
+#[test_case::test_case("echo \"${x:-'$(touch m)'}\"" ; "quoted_expansion_single_quoted_dollar_paren")]
+#[test_case::test_case("echo ${x#{}; touch m; echo }" ; "expansion_unbalanced_brace")]
+#[test_case::test_case("echo ${x#a\"}\"}; touch m #\"" ; "expansion_pattern_with_quote")]
+#[test_case::test_case("echo $'\\\\' $(touch m) #'" ; "ansi_c_string_escaped_backslash_substitution")]
+#[test_case::test_case("echo $'\\\\'; touch m #'" ; "ansi_c_string_escaped_backslash_command")]
+#[test_case::test_case("echo \\ #$(touch m)" ; "hash_after_escaped_space")]
+#[test_case::test_case("echo a\\\n#$(touch m)" ; "hash_after_joined_line")]
+#[test_case::test_case("[[ x =~ a'\\'[[ ]]; touch m #' ]]" ; "test_regex_with_quote")]
+#[test_case::test_case("[[ x == ab' ]] && echo ' ]]; echo $(touch m) #'" ; "test_pattern_with_quote")]
+#[test_case::test_case("echo == a; touch m #}" ; "regex_outside_test")]
+#[test_case::test_case("git status\n\\touch m" ; "line_starts_with_backslash")]
+#[test_case::test_case("export x > f\n\\touch m" ; "line_glued_to_redirect")]
+#[test_case::test_case("git status\n\\\n> m" ; "redirect_glued_to_command")]
+#[test_case::test_case("git status > $\ntouch m" ; "line_glued_to_dollar")]
+fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
+    let (reg, _host) = builtins_host();
+
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert!(scopes.force_prompt, "command: {command:?}");
+}
+
+/// Bash never expands single-quoted strings, `$'...'`, comments, a heredoc with
+/// a quoted delimiter or anything after a backslash, so `$(` or a backtick there
+/// is just text and an allowed command stays allowed. The same goes for `<(` and
+/// `>(` in double quotes and in any heredoc.
+#[test_case::test_case("cat <<'E'\n $(touch m) `x`\nE" ; "single_quoted_delimiter")]
+#[test_case::test_case("cat <<\"E\"\n $(touch m)\nE" ; "double_quoted_delimiter")]
+#[test_case::test_case("cat <<\\E\n `touch m`\nE" ; "escaped_delimiter")]
+#[test_case::test_case("echo ${x:-default}" ; "plain_expansion")]
+#[test_case::test_case("echo '$(touch m) `x`'" ; "single_quoted_string")]
+#[test_case::test_case("echo $'`touch m` <(x)'" ; "ansi_c_string")]
+#[test_case::test_case("echo hi # $(touch m)" ; "comment")]
+#[test_case::test_case("[[ x =~ ^a.*b$ ]]" ; "plain_test_regex")]
+#[test_case::test_case("git commit -m \"fix \\`foo\\` and \\$(bar)\"" ; "escaped_in_string")]
+#[test_case::test_case("cat <<E\nhi \\`touch m\\` \\$(touch m) $HOME\nE" ; "escaped_in_heredoc")]
+#[test_case::test_case("echo \\`touch m\\`" ; "escaped_in_word")]
+#[test_case::test_case("cat <<'E' > out\n `x`\nE\necho hi" ; "quoted_heredoc_into_file")]
+#[test_case::test_case("cat <<-E\n\thi\n\tE" ; "heredoc_dash_tab_indented_end")]
+#[test_case::test_case("echo ${x%.*}" ; "expansion_pattern")]
+#[test_case::test_case("git log \\\n  --oneline \\\n  \\a" ; "joined_lines")]
+#[test_case::test_case("cat <<E > out\n\\`\\`\\`sh\nE" ; "heredoc_into_file_starts_with_backslash")]
+#[test_case::test_case("rg \"^a$\nb\"" ; "dollar_before_line_break_in_string")]
+#[test_case::test_case("rg \"Vec<(String, u32)>\" src" ; "input_process_substitution_in_string")]
+#[test_case::test_case("node -e \"xs.map(x=>(x*2))\"" ; "output_process_substitution_in_string")]
+#[test_case::test_case("cat <<E\nx=>({a:x}) $HOME\nE" ; "process_substitution_in_heredoc")]
+fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
+    let (reg, _host) = builtins_host();
+
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert!(!scopes.force_prompt, "command: {command:?}");
 }
 
 fn exec_tool_with_perms(
@@ -6219,6 +6666,20 @@ fn perm_tool_src(name: &str, handler_body: &str) -> String {
                 return tostring(err)"#,
     "run"
     ; "run_denied"
+)]
+#[test_case::test_case(
+    "chansend_deny",
+    r#"local ok, err = pcall(function() maki.fn.chansend(1, "x") end)
+                return tostring(err)"#,
+    "run"
+    ; "chansend_denied"
+)]
+#[test_case::test_case(
+    "chanclose_deny",
+    r#"local ok, err = pcall(function() maki.fn.chanclose(1, "stdin") end)
+                return tostring(err)"#,
+    "run"
+    ; "chanclose_denied"
 )]
 #[test_case::test_case(
     "agent_deny",
@@ -7276,15 +7737,30 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// The read tool requires limit. offset defaults to the first line.
+/// The read tool requires offset and limit, so that the model states where
+/// to start: with offset optional, it read from line 1 again and again.
 mod read_tool_params {
     use super::*;
 
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
+    const OFFSET_HINT: &str = "Use offset=1 for the top of the file";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "limit": 2 }) ; "left_out")]
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "offset": null, "limit": 2 }) ; "null")]
+    fn missing_offset_says_how_to_read_from_the_top(input: Value) {
+        let (reg, _host) = builtins_host();
+        let entry = reg.get("read").expect("read registered");
+        let err = entry
+            .tool
+            .parse(&input)
+            .err()
+            .expect("missing offset should fail");
+        assert!(err.to_string().contains(OFFSET_HINT), "got: {err}");
+    }
+
     #[test]
-    fn missing_offset_reads_from_the_first_line() {
+    fn offset_one_reads_from_the_first_line() {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.txt");
@@ -7293,7 +7769,7 @@ mod read_tool_params {
         let out = exec_tool(
             &reg,
             "read",
-            serde_json::json!({ "path": path.to_str().unwrap(), "limit": 2 }),
+            serde_json::json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 2 }),
         );
         assert_eq!(out.as_deref(), Ok("1: line 1\n2: line 2"));
     }
@@ -9847,4 +10323,18 @@ fn bash_note_names_only_tools_the_model_can_call(
         config.allowed_tools = owned(allowed);
     });
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
+}
+
+#[test]
+fn a_timer_fires_on_a_headless_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let fired = dir.path().join("fired");
+    let host = PluginHost::start(fresh_registry(), Interaction::None, true).unwrap();
+    host.load_source(
+        "headless_timer",
+        &format!(r#"maki.defer_fn(function() maki.fs.write({fired:?}, "") end, 0)"#),
+    )
+    .unwrap();
+
+    poll_until("the timer never fired", || fired.exists().then_some(()));
 }

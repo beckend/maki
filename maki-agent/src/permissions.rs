@@ -156,6 +156,7 @@ const PROMPT_UNANSWERED_REASON: &str = "permission prompt cancelled, unanswered"
 const UNATTENDED_REASON: &str =
     "no one can answer a permission prompt in this session, so this call needs an allow rule";
 const UNAVAILABLE_PREFIX: &str = "unavailable:";
+const RULE_NOT_SAVED: &str = "your answer holds for this session only";
 
 /// What a background run's denied prompt says when no one is there to answer.
 /// The run is told to hand the problem to its parent instead of retrying.
@@ -169,8 +170,8 @@ pub fn prompt_timeout_reason(scope: &str, secs: u64) -> String {
         "permission prompt for {scope} timed out after {secs}s; ask your parent via send if you need it"
     )
 }
-const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
 
+const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
 fn deny_rule_reason(origin: &str, rule: &PermissionRule) -> String {
     match &rule.scope {
         Some(scope) => format!("deny rule `{scope}` for `{}` in {origin}", rule.tool),
@@ -526,10 +527,14 @@ impl PermissionManager {
     /// plan file write, and last the defaults. Moving one moves the rules.
     /// Every approval among them goes through [`ApprovalGate`], which is what
     /// keeps plan mode's hold from depending on which one happens to run first.
+    ///
+    /// `deny_scopes` only meet the deny rules. An allow, a prompt or a default is
+    /// about the whole line, so they never get that far.
     fn check_inner(
         &self,
         tool: &ToolKey,
         scopes: &[&str],
+        deny_scopes: &[&str],
         force_prompt: bool,
         plan_path: Option<&Path>,
         session_id: Option<&SessionRef>,
@@ -549,7 +554,9 @@ impl PermissionManager {
             Vec::with_capacity(scopes.len())
         };
 
-        for scope in scopes {
+        let deny_only = deny_scopes.iter().map(|scope| (scope, true));
+        let asked = scopes.iter().map(|scope| (scope, false));
+        for (scope, only_denies) in deny_only.chain(asked) {
             let mut has_allow = false;
             for (origin, r) in session
                 .iter()
@@ -586,7 +593,7 @@ impl PermissionManager {
             }
 
             // force_prompt: all scopes will be prompted anyway
-            if !has_allow && !force_prompt {
+            if !has_allow && !force_prompt && !only_denies {
                 unclaimed_scopes.push(scope);
             }
         }
@@ -655,7 +662,7 @@ impl PermissionManager {
     }
 
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
-        self.check_inner(tool, &[scope], false, plan_path, None)
+        self.check_inner(tool, &[scope], &[], false, plan_path, None)
     }
 
     pub fn check_multi(
@@ -665,7 +672,7 @@ impl PermissionManager {
         force_prompt: bool,
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        self.check_inner(tool, scopes, force_prompt, plan_path, None)
+        self.check_inner(tool, scopes, &[], force_prompt, plan_path, None)
     }
 
     pub fn add_session_rule(&self, rule: PermissionRule) {
@@ -845,9 +852,10 @@ impl PermissionManager {
         &self,
         tool: &ToolKey,
         scopes: &[&str],
+        deny_scopes: &[&str],
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        match self.check_inner(tool, scopes, true, plan_path, None) {
+        match self.check_inner(tool, scopes, deny_scopes, true, plan_path, None) {
             PermissionCheck::Denied(reason) => PermissionCheck::Denied(reason),
             PermissionCheck::Allowed | PermissionCheck::NeedsPrompt { .. } => {
                 PermissionCheck::NeedsPrompt {
@@ -880,9 +888,10 @@ impl PermissionManager {
         ask: Option<&str>,
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
+        let deny_refs: Vec<&str> = scopes.deny_scopes.iter().map(|s| s.as_str()).collect();
         let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
-            Some(_) => self.check_escalated(tool, scopes, plan_path),
-            None => self.check_inner(tool, scopes, force_prompt, plan_path, session),
+            Some(_) => self.check_escalated(tool, scopes, &deny_refs, plan_path),
+            None => self.check_inner(tool, scopes, &deny_refs, force_prompt, plan_path, session),
         };
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
         let tool_string = tool.to_string();
@@ -1010,8 +1019,11 @@ impl PermissionManager {
         // so its re-check already sees them.
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
-        if let Some(saved) = saved {
-            saved.write().await;
+        if let Some(saved) = saved
+            && let Err(e) = saved.write().await
+        {
+            let text = format!("{RULE_NOT_SAVED}: {e}");
+            let _ = event_tx.send(AgentEvent::Notice { text });
         }
         let source = answer.decision_source();
         if answer.is_allow() {
@@ -1038,24 +1050,24 @@ struct PendingRules {
 }
 
 impl PendingRules {
-    async fn write(self) {
+    /// Ends at the first scope the file does not take, as it takes no other either.
+    async fn write(self) -> Result<(), String> {
         blocking(move || {
-            for scope in &self.scopes {
-                if let Err(e) =
-                    append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
-                {
-                    warn!(
-                        error = %e,
-                        tool = %self.tool,
-                        scope = %scope,
-                        effect = ?self.effect,
-                        target = ?self.target,
-                        "failed to persist permission rule"
-                    );
-                }
-            }
+            self.scopes.iter().try_for_each(|scope| {
+                append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
+                    .inspect_err(|e| {
+                        warn!(
+                            error = %e,
+                            tool = %self.tool,
+                            scope = %scope,
+                            effect = ?self.effect,
+                            target = ?self.target,
+                            "failed to persist permission rule"
+                        );
+                    })
+            })
         })
-        .await;
+        .await
     }
 }
 
@@ -1887,7 +1899,7 @@ mod tests {
         if let Some(saved) =
             mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
         {
-            saved.write().await;
+            saved.write().await.unwrap();
         }
 
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
@@ -2265,6 +2277,44 @@ mod tests {
         }
     }
 
+    /// The answer still counts here, and the user hears that it will not last.
+    #[tokio::test]
+    async fn an_answer_a_broken_file_cannot_take_holds_for_the_session() {
+        const NOT_UTF8: &[u8] = b"[bash]\ndeny = [\"rm *\"] # \xff\n";
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join(PROJECT_PERMISSIONS);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, NOT_UTF8).unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let (event_tx, mut events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answer = TaggedAnswer::new(TAGGED_REQUEST_ID, PermissionAnswer::AllowAlwaysProject);
+        answer_tx.send(answer.encode()).unwrap();
+
+        let command = BACK_TO_BACK_ASKS[0].1;
+        let event_tx = EventSender::new(event_tx, 0);
+        let answers = AsyncMutex::new(answer_rx);
+        ask_bash(&mgr, command, TAGGED_REQUEST_ID, &event_tx, &answers)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), NOT_UTF8);
+        let check = mgr.check(&ToolKey::native(BASH_TOOL), command, None);
+        assert_eq!(outcome(check), ALLOWED);
+        drop(event_tx);
+        let mut told = Vec::new();
+        while let Some(Envelope { event, .. }) = events.recv().await {
+            if let AgentEvent::Notice { text } = event {
+                told.push(text);
+            }
+        }
+        let [notice] = told.as_slice() else {
+            panic!("one line says so: {told:?}");
+        };
+        assert!(notice.starts_with(RULE_NOT_SAVED), "{notice}");
+        assert!(notice.contains(PROJECT_PERMISSIONS), "{notice}");
+    }
+
     #[test]
     fn generalized_scopes_deduplicates() {
         let scopes = vec!["cargo test".into(), "cargo build".into()];
@@ -2436,6 +2486,58 @@ mod tests {
             mgr.check(&ToolKey::native("bash"), "rm -rf /", None),
             PermissionCheck::Denied(_)
         ));
+    }
+
+    /// A loop the user allowed runs under `default = "deny"` too, so a command
+    /// inside it must not meet that default.
+    #[test]
+    fn a_deny_scope_no_rule_names_changes_nothing() {
+        const LOOP: &str = "for f in *; do rm $f; done";
+        let config = PermissionsConfig {
+            default: DefaultEffect::Deny,
+            ..make_config(vec![allow_rule("for *")])
+        };
+        let mgr = mgr_with(config, PathBuf::from("/tmp"));
+
+        let check = mgr.check_inner(
+            &ToolKey::native(BASH_TOOL),
+            &[LOOP],
+            &["rm $f"],
+            false,
+            None,
+            None,
+        );
+        assert!(matches!(check, PermissionCheck::Allowed));
+    }
+
+    #[tokio::test]
+    async fn a_deny_scope_blocks_under_yolo() {
+        let rule = deny_rule("rm *");
+        let mgr = mgr_with(make_config(vec![rule.clone()]), PathBuf::from("/tmp"));
+        mgr.toggle_yolo();
+        let (event_tx, _events) = unbounded_channel();
+        let scopes = PermissionScopes {
+            deny_scopes: vec!["rm -rf y".to_owned()],
+            ..PermissionScopes::force_prompt("cd x && rm -rf y".to_owned())
+        };
+
+        let err = mgr
+            .enforce(
+                &ToolKey::native(BASH_TOOL),
+                &scopes,
+                None,
+                &EventSender::new(event_tx, 0),
+                None,
+                TAGGED_REQUEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.reason, deny_rule_reason(ORIGIN_CONFIG, &rule));
     }
 
     fn seeded_mgr(yolo: bool) -> PermissionManager {

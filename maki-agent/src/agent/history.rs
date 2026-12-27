@@ -14,10 +14,10 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
-use super::frame::{LiveFrame, NewFrame};
-use crate::InputSource;
+use super::frame::{LiveFrame, NewFrame, RunContext, fingerprint};
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
+use crate::{AgentMode, InputSource};
 
 /// Older sessions carry this one for every cut, whoever made it.
 pub const USER_CANCEL_MARKER: &str = "[Cancelled by user]";
@@ -186,6 +186,9 @@ pub struct History {
     /// turn cancelled mid-request must not forget them.
     landed: Vec<(crate::runs::InboxItem, Option<u32>)>,
     sent: Option<SentRequest>,
+    /// Where the current prompt starts. An index held outside would go stale
+    /// when a compaction in the middle of the prompt shrinks the transcript.
+    prompt_start: usize,
 }
 
 impl History {
@@ -197,6 +200,7 @@ impl History {
             live: None,
             landed: Vec::new(),
             sent: None,
+            prompt_start: 0,
         }
     }
 
@@ -217,6 +221,31 @@ impl History {
     /// Call before [`Self::with_mirror`], which publishes.
     pub fn with_frame(mut self, frame: Option<Arc<StoredFrame>>) -> Self {
         self.snapshot.frame = frame;
+        self
+    }
+
+    /// For a fork: starts under what a live session sends right now, its
+    /// `frame` and its whole tool array, `wire`. The fingerprint comes from
+    /// `context`, this session's own, so its runs keep the frame like one
+    /// they built.
+    pub fn with_live_frame(
+        mut self,
+        frame: &StoredFrame,
+        wire: Arc<Value>,
+        context: &RunContext,
+        mcp: Option<&McpSession>,
+        model: &Model,
+    ) -> Self {
+        let mut stored = frame.clone();
+        stored.fingerprint = fingerprint(context, mcp, model);
+        self.set_frame(NewFrame {
+            stored,
+            live: LiveFrame {
+                tools: context.tools.clone(),
+                wire,
+                model: model.spec(),
+            },
+        });
         self
     }
 
@@ -341,14 +370,24 @@ impl History {
 
     /// For compaction: installs the rewritten transcript and its new `frame`
     /// in one step and publishes once, so no reader, and no failure after it,
-    /// ever sees a transcript without a frame. Context updates go: they were
-    /// changes against the old prompt, which the new one states in full.
+    /// ever sees a transcript without a frame. Context updates go: a fresh
+    /// prompt states those changes itself, and under the old text of a fork
+    /// the next update tells them again.
     /// Thinking is unbound, as signatures belong to the old prefix, and the
     /// epoch moves, so nothing sent before counts as cached. The last request
     /// goes too, so the old frame and wire it holds are released now.
-    pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
+    pub(crate) fn restart(
+        &mut self,
+        mut messages: Vec<Message>,
+        mut frame: NewFrame,
+        prompt_start: usize,
+    ) {
+        if let Some(replaced) = self.frame() {
+            frame.keep_stated_facts(replaced);
+        }
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);
+        self.prompt_start = prompt_start;
         self.sent = None;
         self.live = Some(frame.live);
         self.snapshot.frame = Some(Arc::new(frame.stored));
@@ -376,6 +415,18 @@ impl History {
 
     pub fn as_slice(&self) -> &[Message] {
         &self.snapshot.messages
+    }
+
+    /// Whatever lands from here on belongs to a new prompt.
+    pub fn start_prompt(&mut self) {
+        self.prompt_start = self.len();
+    }
+
+    /// What landed since [`Self::start_prompt`] and is still in the
+    /// transcript. [`Self::truncate`] and [`Self::replace`] can cut below the
+    /// start, so it is clamped.
+    pub fn since_prompt(&self) -> &[Message] {
+        &self.as_slice()[self.prompt_start.min(self.len())..]
     }
 
     pub(crate) fn snapshot(&self) -> &HistorySnapshot {
@@ -531,6 +582,16 @@ pub(super) fn facts_told(frame: &StoredFrame, messages: &[Message]) -> LiveFacts
         facts.apply(update);
     }
     facts
+}
+
+/// The mode the model of this chat was last told about. A fork stays in it, or
+/// it would hear that plan mode ended and that it may edit files.
+pub fn told_mode(snapshot: &HistorySnapshot) -> AgentMode {
+    snapshot
+        .frame
+        .as_deref()
+        .and_then(|frame| facts_told(frame, &snapshot.messages).plan)
+        .map_or(AgentMode::Build, AgentMode::Plan)
 }
 
 pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {

@@ -26,11 +26,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::IntoEnumIterator;
 
-use super::history::History;
+use super::history::{History, HistorySnapshot, facts_told};
 use super::instructions::build_system_prompt;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::prompt::{PromptId, ResolvedPrompts, Slot, SlotKind};
-use crate::template::Vars;
+use crate::template::{Vars, env_vars};
 use crate::tools::{BoxFuture, RequestTools, ToolRegistry};
 
 const UPDATE_OPEN: &str = "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\n";
@@ -42,11 +42,13 @@ pub(crate) const FRAME_REBUILT: &str =
     "The tools or the system prompt changed, so the prompt was rebuilt and its cache starts over.";
 
 /// What a session would start with if it started now, for one model.
+#[derive(Clone)]
 pub struct RunContext {
     pub system: String,
     pub tools: RequestTools,
-    /// What `system` states. `None` when the host wrote it: we don't know
-    /// which facts it mentions, so we never send updates about any.
+    /// What is true now. `system` states the same, except in a fork. `None`
+    /// when the host wrote it: we don't know which facts it mentions, so we
+    /// never send updates about any.
     pub facts: Option<PromptFacts>,
     /// Prompt text the host wrote itself. We can't describe a change to it in
     /// an update, so a frame is only reused while it stays the same.
@@ -89,6 +91,25 @@ impl RunContext {
             system,
             tools,
             facts: None,
+        }
+    }
+
+    /// For a fork of a live session. The prompt is the origin's, and it may
+    /// state an old date, cwd or model. The facts hold this session's, so the
+    /// run tells what differs in an update after the transcript.
+    pub fn forked(origin: &HistorySnapshot, tools: RequestTools, model: &Model) -> Self {
+        let frame = origin.frame.as_deref();
+        let system = frame.and_then(StoredFrame::prefix).unwrap_or_default();
+        let told = frame.and_then(|frame| facts_told(frame, &origin.messages).prompt);
+        let vars = env_vars();
+        Self {
+            facts: told.map(|told| PromptFacts {
+                date: vars.apply("{date}").into_owned(),
+                cwd: vars.apply("{cwd}").into_owned(),
+                model: model.spec(),
+                ..told
+            }),
+            ..Self::fixed(system.to_owned(), tools)
         }
     }
 
@@ -281,6 +302,14 @@ impl LiveFrame {
     }
 }
 
+/// The base part of a live session's `wire`. Its MCP part is the tail, which
+/// the session's `frame` holds too.
+pub fn base_tools(wire: &Value, frame: &StoredFrame) -> Value {
+    let tools = wire.as_array().map_or(&[][..], Vec::as_slice);
+    let base = tools.len().saturating_sub(frame.mcp_tools.len());
+    Value::Array(tools[..base].to_vec())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FrameFit {
     Kept,
@@ -331,12 +360,12 @@ pub(crate) fn fit_frame(
             FrameFit::Kept
         }
         stored => {
-            let inherited = history
-                .frame()
-                .map(|frame| inherited_facts(&frame.facts_at_start(), context.facts.as_ref()))
-                .unwrap_or_default();
             let mut frame = build_frame(context, fingerprint, mcp, model);
-            frame.stored.inherited = inherited;
+            if let Some(replaced) = history.frame() {
+                frame.keep_stated_facts(replaced);
+                frame.stored.inherited =
+                    inherited_facts(&replaced.facts_at_start(), frame.stored.facts.as_ref());
+            }
             history.unbind_thinking();
             history.set_frame(frame);
             if stored.is_some() {
@@ -356,9 +385,20 @@ pub(crate) struct NewFrame {
     pub live: LiveFrame,
 }
 
+impl NewFrame {
+    /// The same text states the same facts, whatever is true by now. A fork
+    /// always reuses the text of its origin, so without this its new frame
+    /// would claim today's facts and no update would correct the old ones.
+    pub(crate) fn keep_stated_facts(&mut self, replaced: &StoredFrame) {
+        if self.stored.prefix() == replaced.prefix() {
+            self.stored.facts.clone_from(&replaced.facts);
+        }
+    }
+}
+
 /// What [`fit_frame`] builds when it replaces a frame, without touching
-/// history. It inherits no facts: the transcript it goes with was rewritten,
-/// and the new prompt states every fact in full.
+/// history. It inherits no facts, because the transcript it goes with was
+/// rewritten.
 pub(crate) fn new_frame(context: RunContext, mcp: Option<&McpSession>, model: &Model) -> NewFrame {
     let fingerprint = fingerprint(&context, mcp, model);
     build_frame(context, fingerprint, mcp, model)
@@ -545,7 +585,7 @@ mod tests {
     use maki_providers::test_support::isolated_home;
     use maki_providers::{ContentBlock, RequestOptions, Role};
 
-    use super::super::history::{HistorySnapshot, SharedMessages};
+    use super::super::history::SharedMessages;
     use super::*;
     use crate::AgentConfig;
     use crate::mcp::test_support::stub_session;
@@ -660,7 +700,7 @@ mod tests {
         );
         in_sync(&history, OTHER_NATIVE_MODEL);
 
-        history.restart(Vec::new(), new_frame(context("b", ""), None, &native));
+        history.restart(Vec::new(), new_frame(context("b", ""), None, &native), 0);
         in_sync(&history, NATIVE_MODEL);
     }
 
@@ -701,7 +741,7 @@ mod tests {
     fn restart(history: &mut History) -> &'static str {
         let messages = history.as_slice().to_vec();
         let frame = new_frame(context("a", ""), None, &model(NATIVE_MODEL));
-        history.restart(messages, frame);
+        history.restart(messages, frame, 0);
         NATIVE_MODEL
     }
 
@@ -730,6 +770,78 @@ mod tests {
         let now = change(&mut history);
 
         assert_eq!(history.sent_prefix(&model(now)).is_some(), still_sent);
+    }
+
+    /// A fork sends exactly what its origin sends next, and its own
+    /// fingerprint keeps that frame, with or without MCP of its own.
+    #[test_case(|_: &mut History| NATIVE_MODEL ; "untouched")]
+    #[test_case(late_tools ; "late_mcp_server")]
+    #[test_case(restart ; "compacted")]
+    fn a_fork_keeps_the_prefix_of_its_origin(change: fn(&mut History) -> &'static str) {
+        let native = model(NATIVE_MODEL);
+        let mirror: SharedMessages =
+            Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
+        let mut origin = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+        fit_frame(
+            &mut origin,
+            context("a", ""),
+            Some(&stub_session(&[("stub.early", "early tool")])),
+            &native,
+        );
+        origin.push(Message::user(REPLY.into()));
+        origin.push(thinking_reply());
+        change(&mut origin);
+
+        let snapshot = mirror.load_full();
+        let frame = snapshot.frame.as_ref().unwrap();
+        let wire = &snapshot.tools.as_ref().unwrap().wire;
+        let base = base_tools(wire, frame);
+        assert_eq!(base, *context("a", "").tools.definitions());
+        let forked = RunContext::forked(
+            &snapshot,
+            RequestTools::with_callable(base, Vec::new()),
+            &native,
+        );
+        for mcp in [None, Some(stub_session(&[]))] {
+            let mut fork = History::new(snapshot.messages.to_vec()).with_live_frame(
+                frame,
+                Arc::clone(wire),
+                &forked,
+                mcp.as_ref(),
+                &native,
+            );
+            let fit = fit_frame(&mut fork, forked.clone(), mcp.as_ref(), &native);
+            assert_eq!(fit, FrameFit::Kept);
+            assert_eq!(fork.request_prefix(), origin.request_prefix());
+            assert_eq!(fork.as_slice(), origin.as_slice());
+        }
+    }
+
+    /// A compaction drops the updates that corrected the origin's prompt, so
+    /// the model is back to what that text says until the next update.
+    #[test_case("a", FrameFit::Kept ; "tools_of_its_origin")]
+    #[test_case("b", FrameFit::Rebuilt ; "tools_of_its_own")]
+    fn a_compacted_fork_holds_what_its_old_prompt_states(tools: &str, fit: FrameFit) {
+        let native = model(NATIVE_MODEL);
+        let stated = facts();
+        let mut origin = History::new(vec![Message::user(REPLY.into())]);
+        let started = RunContext {
+            facts: stated.prompt.clone(),
+            ..context("a", REPLACE)
+        };
+        fit_frame(&mut origin, started, None, &native);
+        let mut moved = stated.clone();
+        prompt(&mut moved).cwd = "/worktree".into();
+        prompt(&mut moved).instructions.clear();
+        origin.push(context_update(&stated, &moved, &ResolvedPrompts::default(), true).unwrap());
+
+        let forked = RunContext::forked(origin.snapshot(), context(tools, "").tools, &native);
+        let mut fork = History::new(origin.as_slice().to_vec()).with_frame(origin.frame().cloned());
+        assert_eq!(fit_frame(&mut fork, forked.clone(), None, &native), fit);
+        assert_eq!(fork.told().unwrap(), moved);
+
+        fork.restart(Vec::new(), new_frame(forked, None, &native), 0);
+        assert_eq!(fork.told().unwrap(), stated);
     }
 
     #[test]

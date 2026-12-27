@@ -7,6 +7,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
 
 const TITLE: &str = " Runs ";
@@ -103,7 +104,7 @@ pub(crate) struct RunsPicker {
 impl RunsPicker {
     pub(crate) fn new() -> Self {
         Self {
-            picker: ListPicker::new(),
+            picker: ListPicker::new(ScrollOwner::RunsPicker),
         }
     }
 
@@ -119,6 +120,10 @@ impl RunsPicker {
 
     pub(crate) fn is_open(&self) -> bool {
         self.picker.is_open()
+    }
+
+    pub(crate) fn scroll_to(&mut self, offset: u32) {
+        self.picker.scroll_to(offset);
     }
 
     pub(crate) fn handle_paste(&mut self, text: &str) {

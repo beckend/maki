@@ -202,7 +202,7 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
         return Ok((ResolvedAuth::bearer(PROVIDER, pool.current())?, None));
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: NOT_AUTHENTICATED.into(),
     })
 }
@@ -454,13 +454,11 @@ async fn browser_login() -> Result<OAuthTokens, AgentError> {
     );
 
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
-        warn!(error = %e, "failed to open browser");
-    }
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
     println!("Waiting for xAI OAuth callback on {redirect_uri}...");
     println!("If the redirect cannot reach this process, paste the complete redirect URL below.");
 
-    let callback = server.wait(&state).await?;
+    let callback = server.wait(&state, &authorize_url).await?;
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),

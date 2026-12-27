@@ -35,6 +35,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
+const HELD_PROMPT_GAP: &str = "\n\n";
 
 /// What `App::checkpoint` last handed to the writer: which session, how far
 /// along it was, and when. The id is part of it because a session swapped into
@@ -169,6 +170,34 @@ fn moved_outcomes(
         .collect()
 }
 
+impl OpenSession {
+    /// For a session opened at process start. The terminal may have started
+    /// this process with nobody watching, so the prompts still queued wait in
+    /// the input box, after the draft, for someone to press Enter.
+    pub fn hold_queued_prompts(&mut self) {
+        let meta = &mut self.session.meta;
+        if meta.queued_messages.is_empty() {
+            return;
+        }
+        let queued = mem::take(&mut meta.queued_messages);
+        let held: Vec<String> = meta
+            .input_draft
+            .take()
+            .into_iter()
+            .chain(queued)
+            // An image sent alone has no text, and the queue stores only text.
+            .filter(|text| !text.is_empty())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        // The gap at the end keeps what was typed while maki starts apart.
+        let text = held.join(HELD_PROMPT_GAP) + HELD_PROMPT_GAP;
+        meta.input_draft_writers = meta.input_draft_writers.or_else(|| turn_writers(&text));
+        meta.input_draft = Some(text);
+    }
+}
+
 impl App {
     /// Stricter than `session_has_content`. A draft or plan mode is not worth a
     /// file, but it is still worth keeping when the picker wants this tab for
@@ -180,6 +209,7 @@ impl App {
             && meta.input_draft.is_none()
             && meta.queued_messages.is_empty()
             && meta.mode == Some(StoredMode::Build)
+            && self.shell.is_idle()
     }
 
     /// The event loop runs this once per frame per session. It syncs whatever
@@ -307,6 +337,7 @@ impl App {
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
                     run: chat.run.clone(),
+                    error: chat.error_text().map(str::to_owned),
                 })
             })
             .collect();
@@ -349,6 +380,7 @@ impl App {
     pub(super) fn reset_ui_chrome(&mut self) {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session), false);
+        self.shell.forget();
     }
 
     /// [`Self::reset_ui_chrome`] that keeps every task tab {keep} accepts, as
@@ -472,9 +504,13 @@ impl App {
                     chat.run = Some(run);
                     chat.mark_finished(outcome, text);
                 }
-                // The session file keeps the transcript but never how it ended,
-                // so a reload admits that instead of guessing.
-                None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+                // The session file says how a task ended only when it failed.
+                // For the rest a reload admits it does not know instead of
+                // guessing.
+                None => match &sa.error {
+                    Some(error) => chat.mark_finished(TaskOutcome::Error, error),
+                    None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+                },
             }
             // After mark_finished, which would stop a still-running clock at
             // the reload instead of the task's end.

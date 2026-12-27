@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use maki_config::UnattendedMode;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -211,7 +212,7 @@ impl PermissionBroker {
             .unwrap_or_else(|e| e.into_inner())
             .remove(request)?;
         if let Ok(mut rx) = self.rx.try_lock() {
-            while rx.try_recv().is_ok() {}
+            while rx.recv().now_or_never().flatten().is_some() {}
         }
         Some((pending.released, pending.wire.clone()))
     }

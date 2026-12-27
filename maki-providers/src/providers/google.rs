@@ -29,6 +29,7 @@ use crate::{
 use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, http_client, ok_sse, ok_text};
 
 pub(crate) const SLUG: &str = "google";
+const RECITATION: &str = "RECITATION";
 const DISPLAY_NAME: &str = "Google";
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const ENV_VAR: &str = "GEMINI_API_KEY";
@@ -350,7 +351,9 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                     }
                     parts.push(part);
                 }
-                ContentBlock::RedactedThinking { .. } | ContentBlock::Unknown(_) => {}
+                ContentBlock::RedactedThinking { .. }
+                | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::Unknown(_) => {}
                 ContentBlock::ToolUse {
                     id: _,
                     name,
@@ -572,6 +575,7 @@ async fn parse_sse(
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut recited = false;
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data else {
@@ -603,6 +607,7 @@ async fn parse_sse(
 
         for candidate in candidates {
             if let Some(reason) = candidate.finish_reason {
+                recited |= reason == RECITATION;
                 stop_reason = Some(StopReason::from_google(&reason)).or(stop_reason);
             }
 
@@ -616,7 +621,7 @@ async fn parse_sse(
             for part in parts {
                 if let Some(func_call) = part.function_call {
                     let id = format!("call_{}_{}", func_call.name, MakiId::generate());
-                    let input = func_call.args.unwrap_or_default();
+                    let input = func_call.args.unwrap_or_else(|| json!({}));
                     let thought_signature = func_call.thought_signature.or(part.thought_signature);
                     event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.clone(),
@@ -629,7 +634,9 @@ async fn parse_sse(
                         thought_signature,
                         input_error: None,
                     });
-                    stop_reason = Some(StopReason::ToolUse);
+                    if stop_reason != Some(StopReason::Refusal) {
+                        stop_reason = Some(StopReason::ToolUse);
+                    }
                 } else if let Some(text) = part.text {
                     if part.thought.unwrap_or(false) {
                         if !text.is_empty() {
@@ -644,6 +651,18 @@ async fn parse_sse(
                 }
             }
         }
+    }
+
+    // What came before the cut is worth keeping, but an empty turn would be
+    // nudged again and again, and each retry sends the whole prompt.
+    let replied = content_blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }
+        )
+    });
+    if recited && !replied {
+        stop_reason = Some(StopReason::Refusal);
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
@@ -859,8 +878,9 @@ mod tests {
 
     #[test_case("STOP", StopReason::EndTurn ; "stop")]
     #[test_case("MAX_TOKENS", StopReason::MaxTokens ; "max_tokens")]
-    #[test_case("SAFETY", StopReason::EndTurn ; "safety")]
-    #[test_case("RECITATION", StopReason::EndTurn ; "recitation")]
+    #[test_case("SAFETY", StopReason::Refusal ; "safety")]
+    #[test_case(RECITATION, StopReason::EndTurn ; "recitation")]
+    #[test_case("PROHIBITED_CONTENT", StopReason::Refusal ; "prohibited_content")]
     #[test_case("unknown", StopReason::EndTurn ; "unknown")]
     fn stop_reason_from_google(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_google(input), expected);
@@ -1063,6 +1083,21 @@ mod tests {
         ));
     }
 
+    #[test_case(json!([{"text": "partial"}]), StopReason::EndTurn ; "text_is_kept")]
+    #[test_case(json!([{"text": "hm", "thought": true}]), StopReason::Refusal ; "only_thinking")]
+    #[test_case(json!([]), StopReason::Refusal ; "empty")]
+    #[tokio::test]
+    async fn parse_sse_recitation_refuses_only_without_a_reply(parts: Value, expected: StopReason) {
+        let chunk = json!({
+            "candidates": [{"content": {"parts": parts}, "finishReason": RECITATION}]
+        });
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("data: {chunk}\n\n")), &tx)
+            .await
+            .unwrap();
+        assert_eq!(result.stop_reason, Some(expected));
+    }
+
     #[tokio::test]
     async fn parse_sse_coalesces_text_deltas_into_one_block() {
         let event = |text: &str| {
@@ -1152,17 +1187,33 @@ mod tests {
         ));
     }
 
+    #[test_case("STOP", StopReason::ToolUse   ; "stop")]
+    #[test_case("SAFETY", StopReason::Refusal ; "refused")]
     #[tokio::test]
-    async fn parse_sse_tool_call() {
-        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":15}}\n\n";
-        let response = sse_body(data);
+    async fn parse_sse_tool_call(finish_reason: &str, expected: StopReason) {
+        let payload = json!({"candidates": [{
+            "content": {"parts": [{"functionCall": {"name": "bash", "args": {"cmd": "ls"}}}]},
+            "finishReason": finish_reason,
+        }]});
+        let response = sse_body(format!("data: {payload}\n\n"));
         let (tx, _rx) = unbounded_channel();
         let result = parse_sse(response, &tx).await.unwrap();
-        assert_eq!(result.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(result.stop_reason, Some(expected));
         assert!(matches!(
             &result.message.content[0],
             ContentBlock::ToolUse { name, .. } if name == "bash"
         ));
+    }
+
+    #[tokio::test]
+    async fn parse_sse_tool_call_without_args_has_an_empty_object() {
+        let data = r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"todo_read"}}]}}]}"#;
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("{data}\n\n")), &tx)
+            .await
+            .unwrap();
+        let inputs: Vec<_> = result.message.tool_uses().map(|(_, _, i)| i).collect();
+        assert_eq!(inputs, [&json!({})]);
     }
 
     #[test_case(

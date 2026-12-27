@@ -11,11 +11,11 @@ mod transcript;
 
 pub use compaction::{CompactReason, CompactTrigger, compact};
 pub use display_order::{DisplayItem, display_order, observation_detail, observation_line};
-pub use frame::{HostPrompt, RunContext, RunContextBuilder, plan_mode_update};
+pub use frame::{HostPrompt, RunContext, RunContextBuilder, base_tools, plan_mode_update};
 pub use history::{
     Cutter, History, HistorySnapshot, SharedHeader, SharedMessages, UNAVAILABLE_RESULT,
     USER_CANCEL_MARKER, close_dangling_tool_calls, live_header, live_history, live_snapshot,
-    publish_live_history, publish_live_session, unbind_thinking,
+    publish_live_history, publish_live_session, told_mode, unbind_thinking,
 };
 pub use hook::{
     AgentCall, AgentHook, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink,
@@ -29,7 +29,8 @@ pub use instructions::{
 #[cfg(test)]
 pub(crate) use run::testing;
 pub use run::{
-    Agent, AgentParams, AgentRunParams, LiveModelSource, ModelSlot, resolve_compaction_model,
+    Agent, AgentParams, AgentRunParams, LiveModelSource, ModelSlot, asks_to_go_on,
+    resolve_compaction_model,
 };
 pub use transcript::{
     NEWER_FORMAT, SessionExport, Transcript, TranscriptError, check_messages, resolve_given,

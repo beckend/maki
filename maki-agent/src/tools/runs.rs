@@ -468,6 +468,7 @@ impl ToolInvocation for RunInvocation {
                     PermissionScopes {
                         scopes,
                         force_prompt,
+                        deny_scopes: Vec::new(),
                     }
                 })
             }

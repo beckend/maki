@@ -233,6 +233,11 @@ impl Future for HeaderFuture {
 pub struct PermissionScopes {
     pub scopes: Vec<String>,
     pub force_prompt: bool,
+    /// The commands inside a line or a block that is one scope, so a rule like
+    /// `rm *` still finds the `rm` in `for f in *; do rm $f; done`. They only
+    /// meet deny rules, never a default.
+    /// The prompt does not show them and an always answer does not save them.
+    pub deny_scopes: Vec<String>,
 }
 
 impl PermissionScopes {
@@ -240,13 +245,14 @@ impl PermissionScopes {
         Self {
             scopes: vec![scope],
             force_prompt: false,
+            deny_scopes: Vec::new(),
         }
     }
 
     pub fn force_prompt(scope: String) -> Self {
         Self {
-            scopes: vec![scope],
             force_prompt: true,
+            ..Self::single(scope)
         }
     }
 }
