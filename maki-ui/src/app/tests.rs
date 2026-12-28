@@ -14737,6 +14737,24 @@ fn start_shell(app: &mut App, handle: &str) {
     ));
 }
 
+/// The way the hub really announces a shell run: the envelope carries the
+/// run's `SubagentInfo`, so the UI opens (a hidden) chat keyed by the handle.
+fn start_shell_run(app: &mut App, handle: &str, name: &str) {
+    run_event(
+        app,
+        handle,
+        name,
+        AgentEvent::NativeRunStarted {
+            handle: handle.into(),
+            name: name.into(),
+            kind: "shell".into(),
+            parent: None,
+            depth: 1,
+            one_shot: true,
+        },
+    );
+}
+
 #[test]
 fn status_segment_hidden_at_zero() {
     let mut app = streaming_app();
@@ -15049,6 +15067,73 @@ fn a_waiting_run_keeps_its_spinner() {
         run_id: maki_agent::BACKGROUND_RUN_ID,
     })));
     assert_eq!(app.chats[idx].run.as_ref().unwrap().state, "running");
+}
+
+/// A shell run has no tab the user can reach, and the turn that spawned it
+/// is over while the command still runs: this is the parked-parent case. Its
+/// chat must survive the turn end (a shell handle is a run handle), and the
+/// busy state must read it from the runs view, or the status bar stops
+/// spinning the moment the parent goes quiet.
+#[test]
+fn a_shell_run_keeps_the_session_busy_after_its_turn_ends() {
+    const SHELL: &str = "sh-cccccc";
+    let mut app = streaming_app();
+    start_shell_run(&mut app, SHELL, "build");
+    let idx = app.chat_of_task(SHELL).expect("the shell run has a chat");
+
+    // The parent's turn ends; the run parks on its command.
+    end_turn(&mut app);
+    assert_eq!(app.status, Status::Idle);
+    assert!(
+        !app.chats[idx].is_finished(),
+        "the turn's end is not the run's end"
+    );
+    assert_eq!(app.chats[idx].task_status(), TaskStatus::Working);
+    assert_eq!(
+        app.running_background_tasks().count(),
+        1,
+        "the shell run counts as background work"
+    );
+    assert!(
+        app.is_working(),
+        "the status bar spins while the command runs"
+    );
+
+    // A state change of the still-live run finds the same chat.
+    run_event(
+        &mut app,
+        SHELL,
+        "build",
+        AgentEvent::NativeRunStateChanged {
+            handle: SHELL.into(),
+            state: "running".into(),
+        },
+    );
+    let same = app.chat_of_task(SHELL).expect("still one chat");
+    assert_eq!(same, idx, "no second chat for the same handle");
+    assert!(app.is_working());
+
+    finish_run(&mut app, SHELL, "build", "completed");
+    assert!(app.chats[same].is_finished());
+    assert!(!app.is_working(), "a finished run leaves the session idle");
+}
+
+/// A parked parent keeps the session busy even if its child's chat went
+/// missing: the runs view carries the truth the busy state reads.
+#[test]
+fn a_waiting_run_is_busy_through_the_runs_view() {
+    const RUN: &str = "ag-busy01";
+    let mut app = test_app();
+    app.native_runs
+        .started(RUN, "reader", "agent", None, "waiting");
+    assert!(
+        app.is_working(),
+        "waiting is a run the session still owes work"
+    );
+    app.native_runs.set_state(RUN, "idle");
+    assert!(!app.is_working(), "an idle run waits for the user, not us");
+    app.native_runs.set_state(RUN, "lost");
+    assert!(!app.is_working());
 }
 
 /// A subagent tab in front is the run's own tab: `/thinking` and `/model`

@@ -239,7 +239,9 @@ impl PermissionPrompt {
         };
         // The user's own asks go ahead of the background runs' waiting ones (not
         // the one on screen), so a flood of those cannot starve them.
-        let background = subagent_id.as_deref().is_some_and(|s| s.starts_with("ag-"));
+        let background = subagent_id
+            .as_deref()
+            .is_some_and(maki_agent::runs::is_run_handle);
         let at = if background {
             self.queue.len()
         } else {
@@ -248,7 +250,7 @@ impl PermissionPrompt {
                     self.queue[i]
                         .subagent_id
                         .as_deref()
-                        .is_some_and(|s| s.starts_with("ag-"))
+                        .is_some_and(maki_agent::runs::is_run_handle)
                 })
                 .unwrap_or(self.queue.len())
         };
@@ -326,7 +328,7 @@ impl PermissionPrompt {
             .queue
             .iter()
             .filter_map(|r| r.subagent_id.as_deref())
-            .filter(|s| s.starts_with("ag-"))
+            .filter(|s| maki_agent::runs::is_run_handle(s))
         {
             if !out.contains(&handle) {
                 out.push(handle);

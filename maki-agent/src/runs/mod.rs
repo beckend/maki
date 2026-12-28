@@ -84,8 +84,16 @@ pub(crate) fn drain_events(rx: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope
 /// The handle of an agent run, and of a shell run. The prefix says what kind
 /// of run a handle names, so a notice about a run can be read without the
 /// run itself.
-const AGENT_HANDLE_PREFIX: &str = "ag-";
-const SHELL_HANDLE_PREFIX: &str = "sh-";
+pub const AGENT_HANDLE_PREFIX: &str = "ag-";
+pub const SHELL_HANDLE_PREFIX: &str = "sh-";
+
+/// Whether an id names a native run, agent (`ag-`) or shell (`sh-`). The UI
+/// has to know: a run outlives the turn that started it, so its chat and its
+/// prompts must not be treated as a legacy task's.
+pub fn is_run_handle(id: &str) -> bool {
+    id.starts_with(AGENT_HANDLE_PREFIX) || id.starts_with(SHELL_HANDLE_PREFIX)
+}
+
 const HANDLE_CHARS: usize = 6;
 /// Crockford base32: no `i`, `l`, `o`, `u`, so handles survive being read aloud.
 const HANDLE_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";

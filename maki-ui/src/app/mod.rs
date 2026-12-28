@@ -1193,7 +1193,7 @@ impl App {
         subagent_id: Option<&str>,
         asker_name: Option<&str>,
     ) -> Option<String> {
-        let handle = subagent_id.filter(|id| is_run_handle(id))?;
+        let handle = subagent_id.filter(|id| maki_agent::runs::is_run_handle(id))?;
         let name = asker_name?;
         Some(format!("{name} ({handle})"))
     }
@@ -2926,9 +2926,13 @@ impl App {
     /// Receipts count, so a task whose tab already closed leaves no idle gap
     /// before its result wakes the agent. A wake that
     /// [`Self::start_woken_run`] is about to claim counts for the same reason.
+    /// A native run counts through the runs view rather than its chat: a
+    /// shell run has no tab at all, and a parked parent (`waiting`) is
+    /// precisely the case where its turn is over and its run is not.
     pub(crate) fn is_working(&self) -> bool {
         self.runs_turn()
             || self.running_background_tasks().next().is_some()
+            || self.native_runs.any_busy()
             || self.live_mailbox().is_some_and(|mailbox| {
                 let backlog = mailbox.backlog();
                 backlog.running || (backlog.wake && self.takes_wake())
@@ -3499,13 +3503,11 @@ fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
     chat.set_highlight_segment(idx);
 }
 
-/// A native background run's tab, keyed by its `ag-` handle. It outlives the
-/// turn, so cancelling or ending a turn leaves it alone; only its own
-/// `NativeRunFinished` closes it.
-fn is_native_run(chat: &Chat) -> bool {
-    chat.task_id().is_some_and(|id| is_run_handle(id))
-}
-
-fn is_run_handle(id: &str) -> bool {
-    id.starts_with("ag-")
+/// A native background run's chat, keyed by its handle (`ag-` agent, `sh-`
+/// shell — a shell run's chat exists but is not a tab the user reaches). It
+/// outlives the turn, so cancelling or ending a turn leaves it alone; only
+/// its own `NativeRunFinished` closes it.
+pub(crate) fn is_native_run(chat: &Chat) -> bool {
+    chat.task_id()
+        .is_some_and(|id| maki_agent::runs::is_run_handle(id))
 }

@@ -16,6 +16,16 @@ pub(crate) fn is_live(state: &str) -> bool {
     LIVE_STATES.contains(&state)
 }
 
+/// The live states that mean a run still owes the session work, so the
+/// session stays busy on it the way it stays busy on a plugin task. An
+/// `idle` run is not work: it sits at its prompt waiting for the user, and
+/// a parked parent is woken before it can sit on one.
+const BUSY_STATES: [&str; 4] = ["queued", "running", "waiting", "stopping"];
+
+pub(crate) fn is_busy(state: &str) -> bool {
+    BUSY_STATES.contains(&state)
+}
+
 pub(crate) struct RunEntry {
     pub(crate) handle: String,
     pub(crate) name: String,
@@ -86,6 +96,13 @@ impl RunsView {
             .iter()
             .find(|e| e.handle == handle)
             .map(|e| e.state.as_str())
+    }
+
+    /// Whether any run still owes the session work. This, and not the chat
+    /// list, is what the session's busy state reads: a shell run has no tab,
+    /// and a run's chat can be gone while the run it names goes on.
+    pub(crate) fn any_busy(&self) -> bool {
+        self.entries.iter().any(|e| is_busy(&e.state))
     }
 
     pub(crate) fn live_handles(&self) -> Vec<&str> {
